@@ -33,7 +33,7 @@ static void inspector_process_ws(inspector_client_t *client) {
     if (frame.opcode == ANT_WS_OPCODE_CLOSE) {
       size_t len = 0;
       uint8_t *close = ant_ws_encode_frame(ANT_WS_OPCODE_CLOSE, frame.payload, frame.payload_len >= 2 ? 2 : 0, false, false, &len);
-      if (close && ant_conn_write(conn, (char *)close, len, NULL, NULL) != 0) free(close);
+      if (close) ant_conn_write(conn, (char *)close, len, NULL, NULL);
       ant_ws_frame_clear(&frame);
       ant_conn_shutdown(conn);
       return;

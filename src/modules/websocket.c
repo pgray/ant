@@ -435,7 +435,7 @@ static void websocket_client_send_close(websocket_state_t *ws, const uint8_t *pa
 static void websocket_server_close_with_code(websocket_state_t *ws, ant_conn_t *conn, uint16_t code, const char *reason) {
   size_t frame_len = 0;
   uint8_t *frame = ant_ws_encode_close_frame(code, reason, false, &frame_len);
-  if (frame && conn && !ant_conn_is_closing(conn)) ant_conn_write(conn, (char *)frame, frame_len, NULL, NULL);
+  if (frame) ant_conn_write(conn, (char *)frame, frame_len, NULL, NULL);
   if (conn) ant_conn_shutdown(conn);
 }
 
@@ -450,7 +450,7 @@ static void websocket_send_control(websocket_state_t *ws, ant_ws_opcode_t opcode
   
   size_t out_len = 0;
   uint8_t *out = ant_ws_encode_frame(opcode, payload, len, false, false, &out_len);
-  if (out && ant_conn_write(conn, (char *)out, out_len, NULL, NULL) != 0) free(out);
+  if (out) ant_conn_write(conn, (char *)out, out_len, NULL, NULL);
 }
 
 static bool websocket_fail(ant_t *js, websocket_state_t *ws, uint16_t code, const char *reason) {
@@ -860,10 +860,7 @@ static ant_value_t js_websocket_send(ant_params_t) {
     free(compressed);
     if (!frame) return Ant_Error_CreateOutOfMemory(js);
     int rc = ant_conn_write(ws->server_conn, (char *)frame, frame_len, NULL, NULL);
-    if (rc != 0) {
-      free(frame);
-      return js_mkerr_typed(js, JS_ERR_TYPE, "%s", uv_strerror(rc));
-    }
+    if (rc != 0) return js_mkerr_typed(js, JS_ERR_TYPE, "%s", uv_strerror(rc));
   }
   return Ant_Value_Undefined;
 }
