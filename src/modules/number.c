@@ -379,21 +379,30 @@ static ant_value_t builtin_number_toString(ant_params_t) {
   return js_mkstr_ascii(js, start, len);
 }
 
+static ant_value_t number_digits_arg(ant_t *js, ant_value_t *args, int nargs, double fallback, double *out) {
+  *out = fallback;
+  if (nargs < 1 || vtype(args[0]) == kTypeUndefined) return Ant_Value_Undefined;
+  if (vtype(args[0]) != kTypeNumber) return string_to_integer_or_infinity(js, args[0], out);
+  *out = string_number_to_integer(Ant_Value_AsNumberUnchecked(args[0]));
+  return Ant_Value_Undefined;
+}
+
+static inline ant_value_t number_nonfinite_string(ant_t *js, double d) {
+  if (isnan(d)) return js_mkstr(js, "NaN", 3);
+  return d > 0 ? js_mkstr(js, "Infinity", 8) : js_mkstr(js, "-Infinity", 9);
+}
+
 static ant_value_t builtin_number_toFixed(ant_params_t) {
   ant_value_t num = unwrap_primitive(js, call_this);
   if (vtype(num) != kTypeNumber) return js_mkerr(js, "toFixed called on non-number");
   
   double d = Ant_Value_AsNumberUnchecked(num);
-  if (isnan(d)) return js_mkstr(js, "NaN", 3);
-  if (isinf(d)) return d > 0 ? js_mkstr(js, "Infinity", 8) : js_mkstr(js, "-Infinity", 9);
-  
-  int digits = 0;
-  if (nargs >= 1 && vtype(args[0]) != kTypeUndefined) {
-    digits = (int) Ant_Value_AsNumberUnchecked(args[0]);
-    if (digits < 0 || digits > 100) {
-      return js_mkerr_typed(js, JS_ERR_RANGE, "toFixed() digits argument must be between 0 and 100");
-    }
-  }
+  double digits;
+  ant_value_t status = number_digits_arg(js, args, nargs, 0, &digits);
+  if (is_err(status)) return status;
+  if (digits < 0 || digits > 100)
+    return js_mkerr_typed(js, JS_ERR_RANGE, "toFixed() digits argument must be between 0 and 100");
+  if (!isfinite(d)) return number_nonfinite_string(js, d);
   
   if (fabs(d) >= 1e21) {
     char buf[64];
@@ -402,7 +411,7 @@ static ant_value_t builtin_number_toFixed(ant_params_t) {
   }
 
   char buf[160];
-  size_t len = ant_number_to_fixed(d, digits, buf, sizeof(buf));
+  size_t len = ant_number_to_fixed(d, (int)digits, buf, sizeof(buf));
   if (len == 0) return js_mkerr(js, "number formatting failed");
   
   return js_mkstr(js, buf, len);
@@ -413,8 +422,6 @@ static ant_value_t builtin_number_toPrecision(ant_params_t) {
   if (vtype(num) != kTypeNumber) return js_mkerr(js, "toPrecision called on non-number");
   
   double d = Ant_Value_AsNumberUnchecked(num);
-  if (isnan(d)) return js_mkstr(js, "NaN", 3);
-  if (isinf(d)) return d > 0 ? js_mkstr(js, "Infinity", 8) : js_mkstr(js, "-Infinity", 9);
   
   if (nargs < 1 || vtype(args[0]) == kTypeUndefined) {
     char buf[64];
@@ -422,13 +429,15 @@ static ant_value_t builtin_number_toPrecision(ant_params_t) {
     return js_mkstr(js, buf, len);
   }
   
-  int precision = (int) Ant_Value_AsNumberUnchecked(args[0]);
-  if (precision < 1 || precision > 100) {
+  double precision;
+  ant_value_t status = number_digits_arg(js, args, nargs, 0, &precision);
+  if (is_err(status)) return status;
+  if (!isfinite(d)) return number_nonfinite_string(js, d);
+  if (precision < 1 || precision > 100)
     return js_mkerr_typed(js, JS_ERR_RANGE, "toPrecision() argument must be between 1 and 100");
-  }
   
   char buf[160];
-  size_t len = ant_number_to_precision(d, precision, buf, sizeof(buf));
+  size_t len = ant_number_to_precision(d, (int)precision, buf, sizeof(buf));
   if (len == 0) return js_mkerr(js, "number formatting failed");
   
   return js_mkstr(js, buf, len);
@@ -439,19 +448,17 @@ static ant_value_t builtin_number_toExponential(ant_params_t) {
   if (vtype(num) != kTypeNumber) return js_mkerr(js, "toExponential called on non-number");
   
   double d = Ant_Value_AsNumberUnchecked(num);
-  if (isnan(d)) return js_mkstr(js, "NaN", 3);
-  if (isinf(d)) return d > 0 ? js_mkstr(js, "Infinity", 8) : js_mkstr(js, "-Infinity", 9);
   
-  int digits = -1;
-  if (nargs >= 1 && vtype(args[0]) != kTypeUndefined) {
-    digits = (int) Ant_Value_AsNumberUnchecked(args[0]);
-    if (digits < 0 || digits > 100) {
-      return js_mkerr_typed(js, JS_ERR_RANGE, "toExponential() argument must be between 0 and 100");
-    }
-  }
+  bool shortest = nargs < 1 || vtype(args[0]) == kTypeUndefined;
+  double digits;
+  ant_value_t status = number_digits_arg(js, args, nargs, 0, &digits);
+  if (is_err(status)) return status;
+  if (!isfinite(d)) return number_nonfinite_string(js, d);
+  if (digits < 0 || digits > 100)
+    return js_mkerr_typed(js, JS_ERR_RANGE, "toExponential() argument must be between 0 and 100");
   
   char buf[160];
-  size_t len = ant_number_to_exponential(d, digits, buf, sizeof(buf));
+  size_t len = ant_number_to_exponential(d, shortest ? -1 : (int)digits, buf, sizeof(buf));
   if (len == 0) return js_mkerr(js, "number formatting failed");
   
   return js_mkstr(js, buf, len);
@@ -517,8 +524,8 @@ static ant_value_t builtin_parseFloat(ant_params_t) {
   
   ant_value_t str_val = args[0];
   if (vtype(str_val) != kTypeString) {
-    const char *str = js_str(js, str_val);
-    str_val = js_mkstr(js, str, strlen(str));
+    str_val = js_template_to_string(js, str_val);
+    if (is_err(str_val)) return str_val;
   }
   
   ant_offset_t str_len, str_off = vstr(js, str_val, &str_len);

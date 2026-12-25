@@ -580,6 +580,7 @@ export function targets() {
     'test_native_completion_errors.cjs',
     'test_mapped_arguments_captured.cjs',
     'test_native_numeric_array_paths.cjs',
+    'test_number_format_args.cjs',
     'test_number_locale_format.cjs',
     'test_intl_plural_relative.cjs',
     'test_number_radix_parseint.cjs',
