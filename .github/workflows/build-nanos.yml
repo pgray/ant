@@ -118,6 +118,12 @@ jobs:
             -H "X-GitHub-Api-Version: 2022-11-28"
           )
 
+          # A pull request from a fork can use this branch's name, and its artifacts
+          # are built from code nobody merged. Only runs of this repository's own
+          # branches may supply the binary that is signed and shipped here.
+          trusted='.head_repository.full_name == env.GITHUB_REPOSITORY and
+            (.event | IN("push", "schedule", "workflow_dispatch"))'
+
           source_run_id="$REQUESTED_RUN_ID"
           if [[ -z "$source_run_id" && -n "$CALLER_RUNNER" ]]; then
             source_run_id="$GITHUB_RUN_ID"
@@ -141,7 +147,7 @@ jobs:
                   source_run_id="$run_id"
                   break 2
                 fi
-              done < <(jq -r '.workflow_runs[].id' <<<"$runs")
+              done < <(jq -r ".workflow_runs[] | select(${trusted}) | .id" <<<"$runs")
             done
           fi
 
@@ -151,10 +157,19 @@ jobs:
           fi
 
           source_sha="$REQUESTED_REVISION"
-          if [[ -z "$source_sha" ]]; then
+          if [[ "$source_run_id" != "$GITHUB_RUN_ID" ]]; then
+            if [[ ! "$source_run_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::Invalid source_run_id '${source_run_id}'"
+              exit 1
+            fi
             source_run=$(curl -fsSL "${headers[@]}" "${api}/actions/runs/${source_run_id}")
-            source_sha=$(jq -r '.head_sha // empty' <<<"$source_run")
+            if ! jq -e "$trusted" >/dev/null <<<"$source_run"; then
+              echo "::error::Workflow run ${source_run_id} is not from a branch of ${GITHUB_REPOSITORY}."
+              exit 1
+            fi
+            source_sha="${source_sha:-$(jq -r '.head_sha // empty' <<<"$source_run")}"
           fi
+          source_sha="${source_sha:-$GITHUB_SHA}"
           if [[ ! "$source_sha" =~ ^[0-9a-fA-F]{40,64}$ ]]; then
             echo "::error::failed to resolve source revision for workflow run ${source_run_id}"
             exit 1

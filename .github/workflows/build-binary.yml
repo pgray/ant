@@ -65,7 +65,7 @@ jobs:
     steps:
       # === ALPINE ARM64 WORKAROUND (must be first) ===
       - name: Setup Alpine ARM64 support
-        uses: laverdet/alpine-arm64@v1
+        uses: laverdet/alpine-arm64@7f0f72ee2f71eb2324e5888e8b6e42b1b53e6160 # v1.0.0
         if: startsWith(inputs.platform, 'linux-musl')
 
       # === LINUX SETUP ===
@@ -89,7 +89,7 @@ jobs:
 
       - name: Setup Windows MSYS2
         if: inputs.platform == 'windows-x64'
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: CLANG64
           cache: true

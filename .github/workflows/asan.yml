@@ -1,0 +1,62 @@
+name: AddressSanitizer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-26.04
+    container: ghcr.io/themackabu/ant-ci-glibc:ubuntu22.04-llvm23-node22
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CC: clang-23
+      CXX: clang++-23
+      CC_LD: lld-23
+      DO_NOT_TRACK: '1'
+      ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-23
+    steps:
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+
+      # The CI image skips recommended packages, which leaves out the sanitizer runtimes.
+      - name: Install the ASan runtime
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libclang-rt-23-dev
+
+      - name: Build
+        run: |
+          meson setup build \
+            -Db_sanitize=address -Doptimization=1 -Db_lto=false -Dstrip=false \
+            -Db_lundef=false -Druntime_binary=disabled
+          meson compile -C build
+
+      # Memory, stack depth and timing limits in some tests do not hold under ASan,
+      # so the job fails on sanitizer reports, from any child process, only.
+      - name: Run tests
+        run: |
+          export ASAN_OPTIONS="log_path=$RUNNER_TEMP/asan-report"
+          { ./build/ant tests/harness/run.js tests || true; } | tee "$RUNNER_TEMP/harness.log"
+          grep -q '^harness: ' "$RUNNER_TEMP/harness.log"
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/asan-report.*)
+          if (( ${#reports[@]} )); then
+            cat "${reports[@]}"
+            echo "::error::AddressSanitizer reported ${#reports[@]} error(s)"
+            exit 1
+          fi
