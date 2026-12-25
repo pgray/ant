@@ -1,10 +1,12 @@
 #pragma once
 
+#include <math.h>
 #include <string.h>
 
 #include "ant.h"
 #include "utils.h"
 #include "internal.h"
+#include "protectors.h"
 
 #include "modules/bigint.h"
 #include "modules/buffer.h"
@@ -61,15 +63,23 @@ ant_value_t js_typedarray_subarray(ant_params_t);
 ant_value_t typedarray_initialize(ant_t *js);
 ant_value_t buffer_unwrap_bigint(ant_value_t value);
 ant_value_t buffer_to_number_value(ant_t *js, ant_value_t value);
+ant_value_t buffer_to_integer_slow(ant_t *js, ant_value_t value, double *out);
+ant_value_t buffer_relative_index_slow(ant_t *js, ant_value_t value, size_t len, size_t *out);
 
 ant_value_t typedarray_coerce_value(ant_t *js, const TypedArrayData *ta, ant_value_t value);
 ant_value_t typedarray_write_value(ant_t *js, TypedArrayData *ta_data, size_t index, ant_value_t value);
+void typedarray_convert_elements(TypedArrayType to, uint8_t *dst, TypedArrayType from, const uint8_t *src, size_t count);
+bool typedarray_store_dense_numbers(TypedArrayData *ta, size_t offset, ant_value_t source, size_t limit);
 ant_value_t js_typedarray_of(ant_native_params_t, TypedArrayType type, ant_value_t proto);
 ant_value_t buffer_unknown_encoding_error(ant_t *js, ant_value_t encoding);
 ant_value_t buffer_require_encoding(ant_t *js, ant_value_t value, BufferEncoding *out);
 ant_value_t buffer_bytes_to_string_enc(ant_t *js, const uint8_t *data, size_t len, BufferEncoding encoding);
 
-ant_value_t create_typed_array_like(ant_t *js, ant_value_t this_val, TypedArrayType type, ArrayBufferData *buffer, size_t byte_offset, size_t length);
+ant_value_t buffer_species_constructor(ant_t *js, ant_value_t exemplar);
+ant_value_t typedarray_array_like_length(ant_t *js, ant_value_t source, size_t *length);
+ant_value_t create_typed_array_for_length(ant_t *js, TypedArrayType type, size_t length, ant_value_t proto);
+ant_value_t typedarray_species_create(ant_t *js, ant_value_t exemplar, TypedArrayType type, ant_value_t *args, int nargs);
+ant_value_t typedarray_species_create_length(ant_t *js, ant_value_t exemplar, TypedArrayType type, size_t length);
 ant_value_t buffer_decode_binary(ant_t *js, const char *str, size_t len, BufferEncoding encoding, uint8_t **out, size_t *out_len);
 ant_value_t buffer_encode_string(ant_t *js, ant_value_t value, BufferEncoding encoding, const uint8_t **out, size_t *out_len, uint8_t **owned);
 ant_value_t buffer_encode_into(ant_t *js, const char *str, size_t len, BufferEncoding encoding, uint8_t *dst, size_t cap, size_t *written);
@@ -99,11 +109,45 @@ static inline void buffer_view_release(ant_t *js, ArrayBufferData *backing, void
   free_array_buffer_data(js, backing);
 }
 
-static inline ssize_t normalize_index(ssize_t idx, ssize_t len) {
-  if (idx < 0) idx += len;
-  if (idx < 0) return 0;
-  if (idx > len) return len;
-  return idx;
+// undefined when the exemplar may resolve to a constructor other than its intrinsic one
+static inline ant_value_t typedarray_default_species(ant_t *js, ant_value_t exemplar, TypedArrayType type) {
+  if (vtype(exemplar) != kTypeObject || !ant_protector_intact(js, ANT_PROTECTOR_TYPED_ARRAY_SPECIES)) return Ant_Value_Undefined;
+  ant_value_t proto = ant_object_proto(js_obj_ptr(exemplar));
+  if (proto == js->builtins.typedarray_protos[type]) return proto;
+  return type == TYPED_ARRAY_UINT8 && proto == js->builtins.buffer_proto ? proto : Ant_Value_Undefined;
+}
+
+// ToIntegerOrInfinity
+static inline ant_value_t buffer_to_integer(ant_t *js, ant_value_t value, double *out) {
+  double number = vtype(value) == kTypeNumber ? Ant_Value_AsNumberUnchecked(value) : HUGE_VAL;
+  if (__builtin_expect(!(fabs(number) <= INT32_MAX), 0)) return buffer_to_integer_slow(js, value, out);
+  *out = (double)(int32_t)number;
+  return Ant_Value_Undefined;
+}
+
+static inline ant_value_t typedarray_array_like_get(ant_t *js, ant_value_t source, size_t index) {
+  char key[24];
+  key[uint_to_str(key, sizeof(key), (uint64_t)index)] = '\0';
+  return js_getprop_fallback(js, source, key);
+}
+
+// Resolves args[i] as a relative index into len. The coercion can run user
+// code, so callers must look at their buffers again afterwards.
+static inline ant_value_t buffer_relative_index(ant_native_params_t, int i, size_t len, size_t fallback, size_t *out) {
+  if (i >= nargs || vtype(args[i]) == kTypeUndefined) {
+    *out = fallback;
+    return Ant_Value_Undefined;
+  }
+
+  if (__builtin_expect(vtype(args[i]) == kTypeNumber, 1)) {
+    double number = Ant_Value_AsNumberUnchecked(args[i]);
+    if (__builtin_expect(number >= 0 && number <= (double)len, 1)) {
+      *out = (size_t)number;
+      return Ant_Value_Undefined;
+    }
+  }
+
+  return buffer_relative_index_slow(js, args[i], len, out);
 }
 
 static inline bool typedarray_type_is_bigint(TypedArrayType type) {

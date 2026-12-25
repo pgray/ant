@@ -41,11 +41,15 @@ for (const reason of [new Error('original'), undefined, null]) {
         assert(state.count() === 1, method + ': iterator was not closed once');
       }
 
+      // TypedArray.from reads the whole iterator before it maps, so there is nothing left to close
       const typedArray = source(closeReason, getter);
+      let steps = 0;
+      typedArray.iterator.next = () => ({ value: 1, done: ++steps > 3 });
       expectThrow(() => Uint8Array.from(typedArray.iterator, () => {
         throw reason;
       }), reason, 'TypedArray.from mapper');
-      assert(typedArray.count() === 1, 'TypedArray.from iterator was not closed once');
+      assert(steps === 4, 'TypedArray.from mapped before the iterator was done');
+      assert(typedArray.count() === 0, 'TypedArray.from closed a finished iterator');
 
       class ThrowingMap extends Map {
         set() { throw reason; }

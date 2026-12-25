@@ -9,6 +9,7 @@ void ant_protectors_invalidate(ant_t *js, ant_object_t *holder, const char *key)
 void ant_symbol_protectors_invalidate(ant_t *js, ant_object_t *holder, ant_offset_t sym_off);
 void ant_regexp_protectors_invalidate(ant_t *js, ant_object_t *holder, bool species);
 void ant_protector_break_all_realms(ant_t *js, uint32_t protectors);
+void ant_typed_array_holder_proto_changed(ant_t *js, const ant_object_t *obj);
 void ant_property_mutation_invalidate_slow(ant_t *js, ant_object_t *holder, const char *key);
 
 typedef enum: uint8_t {
@@ -80,9 +81,10 @@ static inline void ant_iterator_protector_holder_mark(ant_value_t value) {
   if (obj) ant_object_protector_holder_add(obj, ANT_PROTECTOR_HOLDER | ANT_PROTECTOR_HOLDER_ITERATOR);
 }
 
-static inline void ant_iterator_holder_proto_changed(ant_t *js, const ant_object_t *obj) {
-  if (ant_object_protector_holder(obj) & ANT_PROTECTOR_HOLDER_ITERATOR)
-    ant_protector_break_all_realms(js, ANT_PROTECTOR_ITERATOR_RETURN);
+static inline void ant_protector_holder_proto_changed(ant_t *js, const ant_object_t *obj) {
+  uint8_t holder = ant_object_protector_holder(obj);
+  if (holder & ANT_PROTECTOR_HOLDER_ITERATOR) ant_protector_break_all_realms(js, ANT_PROTECTOR_ITERATOR_RETURN);
+  if (holder & ANT_PROTECTOR_HOLDER_TYPED_ARRAY) ant_typed_array_holder_proto_changed(js, obj);
 }
 
 static inline void ant_typed_array_protector_holder_mark(ant_value_t value) {

@@ -11,6 +11,7 @@
 #include "protectors.h"
 #include "gc/roots.h"
 #include "silver/vm.h"
+#include "silver/engine.h"
 #include "modules/bigint.h"
 #include "modules/buffer.h"
 #include "modules/symbol.h"
@@ -349,6 +350,13 @@ static ant_value_t js_buffer_alloc(ant_params_t) {
   );
   
   return is_err(filled) ? filled : result;
+}
+
+// new Buffer(n) allocates, which is what a species lookup on Buffer relies on
+static ant_value_t js_buffer_constructor(ant_params_t) {
+  if (nargs > 0 && vtype(args[0]) == kTypeNumber)
+    return js_buffer_alloc(js, args, 1, Ant_Value_Undefined, call_this, call_func);
+  return js_buffer_from(js, args, nargs, call_new_target, call_this, call_func);
 }
 
 // Buffer.allocUnsafe(size)
@@ -1174,7 +1182,7 @@ void init_buffer_module(ant_t *js) {
   js_set(js, buffer_ctor_obj, "byteLength", Ant_Function_CreateWithArity(js_buffer_byteLength, 2));
   js_define_species_getter(js, buffer_ctor_obj);
 
-  js_set_slot(buffer_ctor_obj, SLOT_CFUNC, Ant_Function_CreateWithArity(js_buffer_from, 3));
+  js_set_slot(buffer_ctor_obj, SLOT_CFUNC, Ant_Function_CreateWithArity(js_buffer_constructor, 3));
   mkprop_exact_attrs(js, buffer_ctor_obj, Ant_String_FromLiteral(js, "prototype"), buffer_proto, ANT_PROP_ATTR_WRITABLE);
   mkprop_exact_attrs(js, buffer_ctor_obj, Ant_String_FromLiteral(js, "name"), Ant_String_FromLiteral(js, "Buffer"), ANT_PROP_ATTR_CONFIGURABLE);
   
@@ -1184,6 +1192,7 @@ void init_buffer_module(ant_t *js) {
 
   ant_typed_array_protector_holder_mark(typedarray_proto);
   ant_typed_array_protector_holder_mark(buffer_proto);
+  ant_typed_array_protector_holder_mark(js_func_obj(buffer_ctor));
   
   for (int type = 0; type < TYPED_ARRAY_COUNT; type++)
     ant_typed_array_protector_holder_mark(js->builtins.typedarray_protos[type]);

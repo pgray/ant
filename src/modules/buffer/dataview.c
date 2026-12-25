@@ -95,7 +95,7 @@ static ant_value_t js_dataview_constructor(ant_params_t) {
   if (!buffer) return js_mkerr(js, "First argument must be an ArrayBuffer");
   
   size_t byte_offset = 0;
-  size_t byte_length = buffer->length;
+  size_t byte_length = 0;
   
   if (nargs > 1) {
     ant_value_t result = js_to_index_fast(js, args[1], &byte_offset);
@@ -105,21 +105,28 @@ static ant_value_t js_dataview_constructor(ant_params_t) {
   if (buffer->is_detached)
     return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot create a view of a detached ArrayBuffer");
   
-  size_t buffer_length = buffer->length;
+  size_t buffer_length = buffer_byte_length(buffer);
   if (byte_offset > buffer_length)
     return js_mkerr_typed(js, JS_ERR_RANGE, "Start offset is outside the bounds of the buffer");
   
-  bool tracking = buffer->resizable;
-  if (nargs > 2 && vtype(args[2]) != kTypeUndefined) {
+  bool has_length = nargs > 2 && vtype(args[2]) != kTypeUndefined;
+  if (has_length) {
     ant_value_t result = js_to_index_fast(js, args[2], &byte_length);
     if (is_err(result)) return result;
     if (byte_length > buffer_length - byte_offset)
       return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid DataView length");
-    tracking = false;
-  } else byte_length = buffer_length - byte_offset;
+  }
 
+  // converting the length may have detached or resized the buffer
   if (buffer->is_detached)
     return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot create a view of a detached ArrayBuffer");
+
+  buffer_length = buffer_byte_length(buffer);
+  if (byte_offset > buffer_length || (has_length && byte_length > buffer_length - byte_offset))
+    return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid DataView length");
+
+  if (!has_length) byte_length = buffer_length - byte_offset;
+  bool tracking = !has_length && buffer->resizable;
 
   DataViewData *dv_data = ta_meta_alloc(js, sizeof(DataViewData));
   if (!dv_data) return js_mkerr(js, "Failed to allocate DataView");

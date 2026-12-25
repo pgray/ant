@@ -12,6 +12,8 @@
 #include "descriptors.h"
 #include "modules/buffer.h"
 #include "native_getter.h"
+#include "silver/vm.h"
+#include "silver/engine.h"
 #include "modules/symbol.h"
 #include "buffer_internal.h"
 
@@ -339,6 +341,10 @@ static ant_value_t buffer_read_max_length(ant_t *js, ant_value_t options, size_t
   return Ant_Value_Undefined;
 }
 
+static __attribute__((noinline, cold)) ant_value_t arraybuffer_alloc_error(ant_t *js) {
+  return js_mkerr_typed(js, JS_ERR_RANGE, "Array buffer allocation failed");
+}
+
 static ant_value_t js_arraybuffer_constructor(ant_params_t) {
   if (vtype(call_new_target) == kTypeUndefined)
     return js_mkerr_typed(js, JS_ERR_TYPE, "ArrayBuffer constructor requires 'new'");
@@ -357,9 +363,7 @@ static ant_value_t js_arraybuffer_constructor(ant_params_t) {
   ArrayBufferData *data = resizable
     ? create_resizable_array_buffer_data(js, length, max_length, false)
     : create_array_buffer_data(js, length);
-  if (!data) return resizable
-    ? js_mkerr_typed(js, JS_ERR_RANGE, "Array buffer allocation failed")
-    : js_mkerr(js, "Failed to allocate ArrayBuffer");
+  if (!data) return arraybuffer_alloc_error(js);
   
   ant_value_t obj = Ant_Object_CreateBare(js);
   ant_value_t proto = js_instance_proto_from_new_target(js, js->builtins.arraybuffer_proto, call_new_target);
@@ -371,37 +375,83 @@ static ant_value_t js_arraybuffer_constructor(ant_params_t) {
   return obj;
 }
 
+static bool arraybuffer_species_is_default(ant_t *js, ant_value_t value, ant_value_t intrinsic_proto) {
+  const ant_object_t *obj = js_obj_ptr(value);
+  return
+    ant_protector_intact(js, ANT_PROTECTOR_TYPED_ARRAY_SPECIES) &&
+    ant_object_proto(obj) == intrinsic_proto && obj->prop_count == 0;
+}
+
+static ant_value_t arraybuffer_species_construct(
+  ant_t *js, ant_value_t ctor, const ArrayBufferData *source, size_t length, ArrayBufferData **out
+) {
+  const char *name = source->is_shared ? "SharedArrayBuffer" : "ArrayBuffer";
+  ant_value_t arg = Ant_Value_FromNumber((double)length);
+  ant_value_t obj = sv_construct(js->vm, js, ctor, &arg, 1, ctor);
+  if (is_err(obj)) return obj;
+
+  ArrayBufferData *data = buffer_get_arraybuffer_data(obj);
+  if (!data || data->is_shared != source->is_shared)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Species constructor did not return a %s", name);
+  if (data == source || data->is_detached || buffer_byte_length(data) < length)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Species constructor returned an unusable %s", name);
+
+  *out = data;
+  return obj;
+}
+
+static ant_value_t arraybuffer_species_create(
+  ant_t *js, ant_value_t exemplar, const ArrayBufferData *source, size_t length, ArrayBufferData **out
+) {
+  bool shared = source->is_shared;
+  if (!arraybuffer_species_is_default(js, exemplar, shared ? js->builtins.sharedarraybuffer_proto : js->builtins.arraybuffer_proto)) {
+    ant_value_t ctor = buffer_species_constructor(js, exemplar);
+    if (is_err(ctor)) return ctor;
+    if (vtype(ctor) != kTypeUndefined) return arraybuffer_species_construct(js, ctor, source, length, out);
+  }
+
+  ArrayBufferData *data = *out = shared ? create_shared_array_buffer_data(length) : create_array_buffer_data(js, length);
+  if (!data) return arraybuffer_alloc_error(js);
+
+  ant_value_t obj = shared ? create_shared_arraybuffer_obj(js, data) : create_arraybuffer_obj(js, data);
+  free_array_buffer_data(js, data);
+  return obj;
+}
+
+static ant_value_t arraybuffer_slice(ant_native_params_t, ant_value_t call_this, bool shared) {
+  const char *name = shared ? "SharedArrayBuffer" : "ArrayBuffer";
+  ArrayBufferData *data = buffer_get_arraybuffer_data(call_this);
+  if (!data || (bool)data->is_shared != shared)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Method %s.prototype.slice called on incompatible receiver", name);
+  if (data->is_detached) return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot slice a detached ArrayBuffer");
+
+  size_t len = buffer_byte_length(data), begin, end;
+  ant_value_t status = buffer_relative_index(js, args, nargs, 0, len, 0, &begin);
+  if (!is_err(status)) status = buffer_relative_index(js, args, nargs, 1, len, len, &end);
+  if (is_err(status)) return status;
+
+  size_t new_length = end > begin ? end - begin : 0;
+  ArrayBufferData *new_data = NULL;
+  ant_value_t out = arraybuffer_species_create(js, call_this, data, new_length, &new_data);
+  if (is_err(out)) return out;
+  if (data->is_detached) return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot slice a detached ArrayBuffer");
+
+  size_t current = buffer_byte_length(data);
+  if (begin >= current) return out;
+  if (new_length > current - begin) new_length = current - begin;
+  memmove(new_data->data, data->data + begin, new_length);
+
+  return out;
+}
+
 // ArrayBuffer.prototype.slice(begin, end)
 static ant_value_t js_arraybuffer_slice(ant_params_t) {
-  ArrayBufferData *data = buffer_get_arraybuffer_data(call_this);
-  if (!data) return js_mkerr(js, "Invalid ArrayBuffer");
-  if (data->is_detached) return js_mkerr(js, "Cannot slice a detached ArrayBuffer");
-  
-  ssize_t len = (ssize_t)data->length;
-  ssize_t begin = 0, end = len;
-  if (nargs > 0 && vtype(args[0]) == kTypeNumber) begin = (ssize_t)Ant_Value_AsNumberUnchecked(args[0]);
-  if (nargs > 1 && vtype(args[1]) == kTypeNumber) end = (ssize_t)Ant_Value_AsNumberUnchecked(args[1]);
-  
-  begin = normalize_index(begin, len);
-  end = normalize_index(end, len);
-  if (end < begin) end = begin;
-  
-  size_t new_length = (size_t)(end - begin);
-  ArrayBufferData *new_data = data->is_shared
-    ? create_shared_array_buffer_data(new_length)
-    : create_array_buffer_data(js, new_length);
-  
-  if (!new_data) return js_mkerr(js, "Failed to allocate new ArrayBuffer");
-  memcpy(new_data->data, data->data + begin, new_length);
+  return arraybuffer_slice(js, args, nargs, call_this, false);
+}
 
-  ant_value_t new_obj = Ant_Object_CreateBare(js);
-  ant_value_t proto = data->is_shared ? js->builtins.sharedarraybuffer_proto : js->builtins.arraybuffer_proto;
-
-  if (is_special_object(proto)) js_set_proto_init(new_obj, proto);
-  js_set_native(new_obj, new_data, BUFFER_ARRAYBUFFER_NATIVE_TAG);
-  arraybuffer_set_finalizer(new_obj);
-  
-  return new_obj;
+// SharedArrayBuffer.prototype.slice(begin, end)
+static ant_value_t js_sharedarraybuffer_slice(ant_params_t) {
+  return arraybuffer_slice(js, args, nargs, call_this, true);
 }
 
 static ant_value_t arraybuffer_transfer(ant_native_params_t, ant_value_t call_this, bool preserve) {
@@ -429,7 +479,7 @@ static ant_value_t arraybuffer_transfer(ant_native_params_t, ant_value_t call_th
       return js_mkerr_typed(js, JS_ERR_RANGE, "ArrayBuffer.prototype.transfer: Invalid length parameter");
 
     ArrayBufferData *moved = create_array_buffer_data(js, 0);
-    if (!moved) return js_mkerr(js, "Failed to allocate new ArrayBuffer");
+    if (!moved) return arraybuffer_alloc_error(js);
 
     size_t old_length = data->length;
     buffer_transfer_storage(js, data, moved);
@@ -443,7 +493,7 @@ static ant_value_t arraybuffer_transfer(ant_native_params_t, ant_value_t call_th
 
   bool same_length = new_length == data->length && !data->resizable;
   ArrayBufferData *new_data = create_array_buffer_data(js, same_length ? 0 : new_length);
-  if (!new_data) return js_mkerr(js, "Failed to allocate new ArrayBuffer");
+  if (!new_data) return arraybuffer_alloc_error(js);
   
   if (same_length) buffer_transfer_storage(js, data, new_data);
   else {
@@ -539,8 +589,8 @@ static ant_value_t js_sharedarraybuffer_grow(ant_params_t) {
 // ArrayBuffer.prototype.detached getter
 static ant_value_t js_arraybuffer_detached_getter(ant_params_t) {
   ArrayBufferData *data = buffer_get_arraybuffer_data(call_this);
-  if (!data) return Ant_Value_False;
-  
+  if (!data || data->is_shared)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Method get ArrayBuffer.prototype.detached called on incompatible receiver");
   return Ant_Value_FromBool(data->is_detached);
 }
 
@@ -634,9 +684,7 @@ static ant_value_t js_sharedarraybuffer_constructor(ant_params_t) {
     ? create_resizable_array_buffer_data(js, length, max_length, true)
     : create_shared_array_buffer_data(length);
   
-  if (!data) return growable
-    ? js_mkerr_typed(js, JS_ERR_RANGE, "Array buffer allocation failed")
-    : js_mkerr(js, "Failed to allocate SharedArrayBuffer");
+  if (!data) return arraybuffer_alloc_error(js);
   
   ant_value_t obj = Ant_Object_CreateBare(js);
   ant_value_t proto = js_instance_proto_from_new_target(js, js->builtins.sharedarraybuffer_proto, call_new_target);
@@ -693,6 +741,8 @@ void arraybuffer_initialize(ant_t *js) {
   
   ant_value_t arraybuffer_ctor = js_obj_to_func(js, arraybuffer_ctor_obj);
   defmethod(js, arraybuffer_proto, "constructor", 11, arraybuffer_ctor);
+  ant_typed_array_protector_holder_mark(arraybuffer_proto);
+  ant_typed_array_protector_holder_mark(js_func_obj(arraybuffer_ctor));
   js_set_global_builtin(js, "ArrayBuffer", arraybuffer_ctor);
 }
 
@@ -704,7 +754,7 @@ void sharedarraybuffer_initialize(ant_t *js) {
   js_set_proto_init(sharedarraybuffer_proto, object_proto);
   js->builtins.sharedarraybuffer_proto = sharedarraybuffer_proto;
   
-  defmethod(js, sharedarraybuffer_proto, "slice", 5, Ant_Function_CreateWithArity(js_arraybuffer_slice, 2));
+  defmethod(js, sharedarraybuffer_proto, "slice", 5, Ant_Function_CreateWithArity(js_sharedarraybuffer_slice, 2));
   defmethod(js, sharedarraybuffer_proto, "grow", 4, Ant_Function_CreateWithArity(js_sharedarraybuffer_grow, 1));
   js_set_getter_desc(js, sharedarraybuffer_proto, "growable", 8, Ant_Function_Create(js_sharedarraybuffer_growable_getter), JS_DESC_C);
   js_set_getter_desc(js, sharedarraybuffer_proto, "maxByteLength", 13, Ant_Function_Create(js_sharedarraybuffer_maxByteLength_getter), JS_DESC_C);
@@ -718,5 +768,7 @@ void sharedarraybuffer_initialize(ant_t *js) {
   
   ant_value_t sharedarraybuffer_ctor = js_obj_to_func(js, sharedarraybuffer_ctor_obj);
   defmethod(js, sharedarraybuffer_proto, "constructor", 11, sharedarraybuffer_ctor);
+  ant_typed_array_protector_holder_mark(sharedarraybuffer_proto);
+  ant_typed_array_protector_holder_mark(js_func_obj(sharedarraybuffer_ctor));
   js_set_global_builtin(js, "SharedArrayBuffer", sharedarraybuffer_ctor);
 }

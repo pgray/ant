@@ -18,6 +18,7 @@
 #include "descriptors.h"
 
 #include "modules/assert.h"
+#include "modules/buffer.h"
 #include "modules/iterator.h"
 #include "modules/generator.h"
 #include "modules/symbol.h"
@@ -76,6 +77,12 @@ static inline ant_value_t iter_get_element(ant_t *js, ant_value_t obj, uint32_t 
   return js_get(js, obj, buf);
 }
 
+static inline bool iter_read_element(ant_t *js, ant_value_t obj, const TypedArrayData *view, uint32_t idx, ant_value_t *out) {
+  if (view) return buffer_typedarray_data_read_index(js, view, idx, out);
+  *out = iter_get_element(js, obj, idx);
+  return !Ant_Exception_Pending(js);
+}
+
 // TODO: optimize?
 static inline ant_offset_t iter_get_length(ant_t *js, ant_value_t obj) {
   if (vtype(obj) == kTypeArray) return js_arr_len(js, obj);
@@ -96,18 +103,31 @@ static bool advance_array(ant_t *js, iterator_t *it, ant_value_t *out) {
   uint32_t kind = iter_state_kind(state);
   uint32_t idx = iter_state_index(state);
   
+  // an exhausted iterator has let go of its array
+  if (vtype(array) == kTypeUndefined) {
+    if (vtype(state_v) != kTypeNumber) js_mkerr_typed(js, JS_ERR_TYPE, "Array Iterator next called on incompatible receiver");
+    return false;
+  }
+
+  const TypedArrayData *view = vtype(array) == kTypeArray ? NULL : buffer_get_typedarray_data(array);
+  if (view && !buffer_typedarray_iterable(js, array, view)) return false;
+
   // array-likes read through getters, which may throw; a pending exception
   // ends the iteration instead of passing the error on as a value
-  ant_offset_t len = iter_get_length(js, array);
-  if (Ant_Exception_Pending(js) || (ant_offset_t)idx >= len) return false;
+  ant_offset_t len = view ? (ant_offset_t)view->length : iter_get_length(js, array);
+  if (!view && Ant_Exception_Pending(js)) return false;
+  if ((ant_offset_t)idx >= len) {
+    js_set_slot(iter, SLOT_DATA, Ant_Value_Undefined);
+    return false;
+  }
 
   switch (kind) {
     case ARR_ITER_KEYS:
       *out = Ant_Value_FromNumber((double)idx);
       break;
     case ARR_ITER_ENTRIES: {
-      ant_value_t elem = iter_get_element(js, array, idx);
-      if (Ant_Exception_Pending(js)) return false;
+      ant_value_t elem;
+      if (!iter_read_element(js, array, view, idx, &elem)) return false;
       GC_ROOT_SAVE(mark, js);
       GC_ROOT_PIN(js, elem);
       ant_value_t pair = Ant_Array_Create(js);
@@ -118,8 +138,8 @@ static bool advance_array(ant_t *js, iterator_t *it, ant_value_t *out) {
       break;
     }
     default: {
-      ant_value_t elem = iter_get_element(js, array, idx);
-      if (Ant_Exception_Pending(js)) return false;
+      ant_value_t elem;
+      if (!iter_read_element(js, array, view, idx, &elem)) return false;
       *out = elem;
       break;
     }

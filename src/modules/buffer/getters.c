@@ -1,14 +1,22 @@
 #include "ant.h"
 #include "errors.h"
 #include "internal.h"
-#include "protectors.h"
 #include "modules/buffer.h"
 #include "buffer_internal.h"
 
-static ant_value_t js_arraybuffer_byteLength_getter(ant_params_t) {
+static ant_value_t arraybuffer_byte_length(ant_t *js, ant_value_t call_this, bool shared, const char *name) {
   ArrayBufferData *data = buffer_get_arraybuffer_data(call_this);
-  if (!data || data->is_detached) return Ant_Value_FromNumber(0);
-  return Ant_Value_FromNumber((double)data->length);
+  if (!data || (bool)data->is_shared != shared)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Method get %s.prototype.byteLength called on incompatible receiver", name);
+  return Ant_Value_FromNumber(data->is_detached ? 0 : (double)buffer_byte_length(data));
+}
+
+static ant_value_t js_arraybuffer_byteLength_getter(ant_params_t) {
+  return arraybuffer_byte_length(js, call_this, false, "ArrayBuffer");
+}
+
+static ant_value_t js_sharedarraybuffer_byteLength_getter(ant_params_t) {
+  return arraybuffer_byte_length(js, call_this, true, "SharedArrayBuffer");
 }
 
 static __attribute__((noinline, cold)) ant_value_t typedarray_receiver_error(ant_t *js, const char *getter) {

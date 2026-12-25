@@ -17,70 +17,27 @@
 #include "modules/iterator.h"
 #include "buffer_internal.h"
 
-static bool advance_typedarray(ant_t *js, iterator_t *it, ant_value_t *out) {
-  ant_value_t iter = it->iterator;
-  ant_value_t ta_obj = js_get_slot(iter, SLOT_DATA);
-  ant_value_t state_v = js_get_slot(iter, SLOT_ITER_STATE);
-  uint32_t state = (vtype(state_v) == kTypeNumber) ? (uint32_t)Ant_Value_AsNumberUnchecked(state_v) : 0;
-  
-  uint32_t kind = iter_state_kind(state);
-  uint32_t idx  = iter_state_index(state);
-
-  TypedArrayData *ta = buffer_get_typedarray_data(ta_obj);
-  if (!Ant_Buffer_ViewIsLive(ta) || idx >= (uint32_t)ta->length) return false;
-  
-  ant_value_t value;
-  if (!buffer_typedarray_data_read_index(js, ta, idx, &value)) return false;
-
-  switch (kind) {
-  case ARR_ITER_KEYS:
-    *out = Ant_Value_FromNumber((double)idx);
-    break;
-  case ARR_ITER_ENTRIES: {
-    ant_value_t pair = Ant_Array_Create(js);
-    js_arr_push(js, pair, Ant_Value_FromNumber((double)idx));
-    js_arr_push(js, pair, value);
-    *out = pair;
-    break;
-  }
-  default:
-    *out = value;
-    break;
-  }
-
-  js_set_slot(iter, SLOT_ITER_STATE, Ant_Value_FromNumber((double)iter_state_pack(kind, idx + 1)));
-  return true;
-}
-
-static ant_value_t ta_iter_next(ant_params_t) {
-  return js_iter_next_result(js, call_this, advance_typedarray);
-}
-
 static ant_value_t ta_values(ant_params_t) {
   if (!typedarray_live(call_this)) return typedarray_this_error(js, call_this);
-  ant_value_t iter = Ant_Object_CreateBare(js);
-  js_set_slot_wb(js, iter, SLOT_DATA, call_this);
-  js_set_slot(iter, SLOT_ITER_STATE, Ant_Value_FromNumber((double)iter_state_pack(ARR_ITER_VALUES, 0)));
-  js_set_proto_init(iter, js->builtins.typedarray_iter_proto);
-  return iter;
+  return make_array_iterator(js, call_this, ARR_ITER_VALUES);
 }
 
 static ant_value_t ta_keys(ant_params_t) {
   if (!typedarray_live(call_this)) return typedarray_this_error(js, call_this);
-  ant_value_t iter = Ant_Object_CreateBare(js);
-  js_set_slot_wb(js, iter, SLOT_DATA, call_this);
-  js_set_slot(iter, SLOT_ITER_STATE, Ant_Value_FromNumber((double)iter_state_pack(ARR_ITER_KEYS, 0)));
-  js_set_proto_init(iter, js->builtins.typedarray_iter_proto);
-  return iter;
+  return make_array_iterator(js, call_this, ARR_ITER_KEYS);
 }
 
 static ant_value_t ta_entries(ant_params_t) {
   if (!typedarray_live(call_this)) return typedarray_this_error(js, call_this);
-  ant_value_t iter = Ant_Object_CreateBare(js);
-  js_set_slot_wb(js, iter, SLOT_DATA, call_this);
-  js_set_slot(iter, SLOT_ITER_STATE, Ant_Value_FromNumber((double)iter_state_pack(ARR_ITER_ENTRIES, 0)));
-  js_set_proto_init(iter, js->builtins.typedarray_iter_proto);
-  return iter;
+  return make_array_iterator(js, call_this, ARR_ITER_ENTRIES);
+}
+
+// Element read for the callback methods: a callback may have shrunk or
+// detached the buffer, which leaves the remaining elements undefined.
+static inline ant_value_t typedarray_element(ant_t *js, const TypedArrayData *ta, size_t index) {
+  ant_value_t value = Ant_Value_Undefined;
+  buffer_typedarray_data_read_index(js, ta, index, &value);
+  return value;
 }
 
 static ant_value_t js_typedarray_every(ant_params_t) {
@@ -93,9 +50,9 @@ static ant_value_t js_typedarray_every(ant_params_t) {
   ant_value_t callback = args[0];
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
 
-  for (size_t i = 0; i < ta_data->length; i++) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) return Ant_Value_False;
+  for (size_t i = 0, len = ta_data->length; i < len; i++) {
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
 
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)i), call_this };
     ant_value_t result = sv_vm_call(js->vm, js, callback, this_arg, call_args, 3, NULL, Ant_Value_Undefined);
@@ -114,9 +71,9 @@ static ant_value_t js_typedarray_forEach(ant_params_t) {
   if (!ta_data) return typedarray_this_error(js, call_this);
 
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
-  for (size_t i = 0; i < ta_data->length; i++) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) return Ant_Value_Undefined;
+  for (size_t i = 0, len = ta_data->length; i < len; i++) {
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)i), call_this };
     ant_value_t result = sv_vm_call(js->vm, js, args[0], this_arg, call_args, 3, NULL, Ant_Value_Undefined);
     if (is_err(result)) return result;
@@ -133,9 +90,9 @@ static ant_value_t js_typedarray_some(ant_params_t) {
   if (!ta_data) return typedarray_this_error(js, call_this);
 
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
-  for (size_t i = 0; i < ta_data->length; i++) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) return Ant_Value_False;
+  for (size_t i = 0, len = ta_data->length; i < len; i++) {
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)i), call_this };
     ant_value_t result = sv_vm_call(js->vm, js, args[0], this_arg, call_args, 3, NULL, Ant_Value_Undefined);
     if (is_err(result)) return result;
@@ -153,9 +110,9 @@ static ant_value_t js_typedarray_find(ant_params_t) {
   if (!ta_data) return typedarray_this_error(js, call_this);
 
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
-  for (size_t i = 0; i < ta_data->length; i++) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) return Ant_Value_Undefined;
+  for (size_t i = 0, len = ta_data->length; i < len; i++) {
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)i), call_this };
     ant_value_t result = sv_vm_call(js->vm, js, args[0], this_arg, call_args, 3, NULL, Ant_Value_Undefined);
     if (is_err(result)) return result;
@@ -173,9 +130,9 @@ static ant_value_t js_typedarray_findIndex(ant_params_t) {
   if (!ta_data) return typedarray_this_error(js, call_this);
 
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
-  for (size_t i = 0; i < ta_data->length; i++) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) return Ant_Value_FromNumber(-1);
+  for (size_t i = 0, len = ta_data->length; i < len; i++) {
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)i), call_this };
     ant_value_t result = sv_vm_call(js->vm, js, args[0], this_arg, call_args, 3, NULL, Ant_Value_Undefined);
     if (is_err(result)) return result;
@@ -194,8 +151,8 @@ static ant_value_t typedarray_find_last(ant_t *js, ant_value_t *args, int nargs,
 
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
   for (size_t i = ta_data->length; i > 0; i--) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i - 1, &value)) value = Ant_Value_Undefined;
+    ant_value_t value = typedarray_element(js, ta_data, i - 1);
+    if (is_err(value)) return value;
 
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)(i - 1)), call_this };
     ant_value_t result = sv_vm_call(js->vm, js, args[0], this_arg, call_args, 3, NULL, Ant_Value_Undefined);
@@ -263,19 +220,15 @@ static ant_value_t js_typedarray_map(ant_params_t) {
   TypedArrayData *ta_data = typedarray_live(call_this);
   if (!ta_data) return typedarray_this_error(js, call_this);
 
-  ArrayBufferData *buffer = create_array_buffer_data(js, ta_data->byte_length);
-  if (!buffer) return js_mkerr(js, "Failed to allocate buffer");
-  
-  ant_value_t out = create_typed_array_like(js, call_this, ta_data->type, buffer, 0, ta_data->length);
-  free_array_buffer_data(js, buffer);
-  
+  size_t len = ta_data->length;
+  ant_value_t out = typedarray_species_create_length(js, call_this, ta_data->type, len);
   if (is_err(out)) return out;
   TypedArrayData *out_ta = buffer_get_typedarray_data(out);
 
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
-  for (size_t i = 0; i < ta_data->length; i++) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) return out;
+  for (size_t i = 0; i < len; i++) {
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)i), call_this };
     ant_value_t mapped = sv_vm_call(js->vm, js, args[0], this_arg, call_args, 3, NULL, Ant_Value_Undefined);
     if (is_err(mapped)) return mapped;
@@ -298,11 +251,9 @@ static ant_value_t js_typedarray_filter(ant_params_t) {
   defer gc_temp_root_scope_end(&kept);
 
   ant_value_t this_arg = nargs > 1 ? args[1] : Ant_Value_Undefined;
-  ant_value_t out = Ant_Value_Undefined;
-  
-  for (size_t i = 0; i < ta_data->length; i++) {
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) continue;
+  for (size_t i = 0, len = ta_data->length; i < len; i++) {
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
     ant_value_t call_args[3] = { value, Ant_Value_FromNumber((double)i), call_this };
     ant_value_t result = sv_vm_call(js->vm, js, args[0], this_arg, call_args, 3, NULL, Ant_Value_Undefined);
     if (is_err(result)) return result;
@@ -310,12 +261,7 @@ static ant_value_t js_typedarray_filter(ant_params_t) {
   }
 
   size_t count = kept.len;
-  ArrayBufferData *buffer = create_array_buffer_data(js, count * get_element_size(ta_data->type));
-  if (!buffer) return js_mkerr(js, "Failed to allocate buffer");
-  
-  out = create_typed_array_like(js, call_this, ta_data->type, buffer, 0, count);
-  free_array_buffer_data(js, buffer);
-  
+  ant_value_t out = typedarray_species_create_length(js, call_this, ta_data->type, count);
   if (is_err(out)) return out;
   TypedArrayData *out_ta = buffer_get_typedarray_data(out);
 
@@ -336,22 +282,19 @@ static ant_value_t js_typedarray_reduce_common(ant_native_params_t, ant_value_t 
   if (ta_data->length == 0 && nargs < 2)
     return js_mkerr_typed(js, JS_ERR_TYPE, "Reduce of empty TypedArray with no initial value");
 
-  size_t i = right ? ta_data->length : 0;
+  size_t len = ta_data->length, done = 0;
   ant_value_t acc = nargs > 1 ? args[1] : Ant_Value_Undefined;
   if (nargs < 2) {
-    if (right) i--;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &acc)) return Ant_Value_Undefined;
-    if (!right) i++;
+    acc = typedarray_element(js, ta_data, right ? len - 1 : 0);
+    done = 1;
   }
 
-  while (right ? (i > 0) : (i < ta_data->length)) {
-    if (right) i--;
-    ant_value_t value = Ant_Value_Undefined;
-    if (!buffer_typedarray_data_read_index(js, ta_data, i, &value)) return acc;
+  for (; done < len && !is_err(acc); done++) {
+    size_t i = right ? len - 1 - done : done;
+    ant_value_t value = typedarray_element(js, ta_data, i);
+    if (is_err(value)) return value;
     ant_value_t call_args[4] = { acc, value, Ant_Value_FromNumber((double)i), call_this };
     acc = sv_vm_call(js->vm, js, args[0], Ant_Value_Undefined, call_args, 4, NULL, Ant_Value_Undefined);
-    if (is_err(acc)) return acc;
-    if (!right) i++;
   }
 
   return acc;
@@ -369,84 +312,88 @@ static ant_value_t js_typedarray_reduceRight(ant_params_t) {
 static ant_value_t js_typedarray_at(ant_params_t) {
   TypedArrayData *ta_data = typedarray_live(call_this);
   if (!ta_data) return typedarray_this_error(js, call_this);
-  
-  if (nargs == 0 || vtype(args[0]) != kTypeNumber) return Ant_Value_Undefined;
-  
-  ssize_t len = (ssize_t)ta_data->length;
-  ssize_t idx = (ssize_t)Ant_Value_AsNumberUnchecked(args[0]);
-  if (idx < 0) idx += len;
-  if (idx < 0 || idx >= len) return Ant_Value_Undefined;
-  if (!Ant_Buffer_ViewIsLive(ta_data)) return Ant_Value_Undefined;
-  
-  ant_value_t value;
-  if (!buffer_typedarray_data_read_index(js, ta_data, (size_t)idx, &value)) return Ant_Value_Undefined;
-  return value;
+
+  double len = (double)ta_data->length, index;
+  ant_value_t status = buffer_to_integer(js, nargs > 0 ? args[0] : Ant_Value_Undefined, &index);
+  if (is_err(status)) return status;
+
+  if (index < 0) index += len;
+  if (index < 0 || index >= len) return Ant_Value_Undefined;
+  return typedarray_element(js, ta_data, (size_t)index);
 }
 
+static inline bool typedarray_bytes_overlap(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
+  return (uintptr_t)a < (uintptr_t)b + b_len && (uintptr_t)b < (uintptr_t)a + a_len;
+}
+
+// TypedArray.prototype.slice(begin, end)
 static ant_value_t js_typedarray_slice(ant_params_t) {
   TypedArrayData *ta_data = typedarray_live(call_this);
   if (!ta_data) return typedarray_this_error(js, call_this);
-  
-  ssize_t len = (ssize_t)ta_data->length;
-  ssize_t begin = 0, end = len;
-  
-  if (nargs > 0 && vtype(args[0]) == kTypeNumber) begin = (ssize_t)Ant_Value_AsNumberUnchecked(args[0]);
-  if (nargs > 1 && vtype(args[1]) == kTypeNumber) end = (ssize_t)Ant_Value_AsNumberUnchecked(args[1]);
-  
-  begin = normalize_index(begin, len);
-  end = normalize_index(end, len);
-  if (end < begin) end = begin;
-  
-  size_t new_length = (size_t)(end - begin);
-  size_t element_size = get_element_size(ta_data->type);
-  ArrayBufferData *new_buffer = create_array_buffer_data(js, new_length * element_size);
-  if (!new_buffer) return js_mkerr(js, "Failed to allocate new buffer");
-  
-  memcpy(
-    new_buffer->data, 
-    ta_data->buffer->data + ta_data->byte_offset + (size_t)begin * element_size,
-    new_length * element_size
-  );
-  
-  ant_value_t out = create_typed_array_like(
-    js, call_this, ta_data->type, 
-    new_buffer, 0, new_length
-  ); free_array_buffer_data(js, new_buffer);
-  
+
+  size_t len = ta_data->length, begin, end;
+  ant_value_t status = buffer_relative_index(js, args, nargs, 0, len, 0, &begin);
+  if (!is_err(status)) status = buffer_relative_index(js, args, nargs, 1, len, len, &end);
+  if (is_err(status)) return status;
+
+  size_t count = end > begin ? end - begin : 0;
+  ant_value_t out = typedarray_species_create_length(js, call_this, ta_data->type, count);
+  if (is_err(out) || count == 0) return out;
+
+  if (!typedarray_view_live(ta_data)) return typedarray_this_error(js, call_this);
+  if (end > ta_data->length) end = ta_data->length;
+  if (begin >= end) return out;
+
+  TypedArrayData *out_ta = buffer_get_typedarray_data(out);
+  count = end - begin;
+  if (count > out_ta->length) count = out_ta->length;
+
+  if (out_ta->type != ta_data->type) {
+    for (size_t i = 0; i < count; i++) {
+      ant_value_t value = typedarray_element(js, ta_data, begin + i);
+      if (!is_err(value)) value = typedarray_write_value(js, out_ta, i, value);
+      if (is_err(value)) return value;
+    }
+    return out;
+  }
+
+  size_t element_size = get_element_size(ta_data->type), bytes = count * element_size;
+  const uint8_t *src = ta_data->buffer->data + ta_data->byte_offset + begin * element_size;
+  uint8_t *dst = out_ta->buffer->data + out_ta->byte_offset;
+
+  // the copy is defined as ascending, so a species result over the same buffer sees its own writes
+  if (dst > src && typedarray_bytes_overlap(dst, bytes, src, bytes))
+    for (size_t i = 0; i < bytes; i++) dst[i] = src[i];
+  else memmove(dst, src, bytes);
+
   return out;
 }
 
 // TypedArray.prototype.subarray(begin, end)
 ant_value_t js_typedarray_subarray(ant_params_t) {
   TypedArrayData *ta_data = buffer_get_typedarray_data(call_this);
-  if (!ta_data || !Ant_Buffer_IsLive(ta_data->backing)) return typedarray_this_error(js, call_this);
-  
-  ssize_t len = typedarray_view_live(ta_data) ? (ssize_t)ta_data->length : 0;
-  ssize_t begin = 0, end = len;
-  
-  if (nargs > 0 && vtype(args[0]) == kTypeNumber) begin = (ssize_t)Ant_Value_AsNumberUnchecked(args[0]);
-  if (nargs > 1 && vtype(args[1]) == kTypeNumber) end = (ssize_t)Ant_Value_AsNumberUnchecked(args[1]);
-  
-  begin = normalize_index(begin, len);
-  end = normalize_index(end, len);
-  if (end < begin) end = begin;
-  
-  size_t new_length = (size_t)(end - begin);
-  size_t element_size = get_element_size(ta_data->type);
-  size_t new_offset = ta_data->byte_offset + (size_t)begin * element_size;
+  if (!ta_data) return typedarray_this_error(js, call_this);
 
-  ant_value_t out = create_typed_array_like(
-    js, call_this, ta_data->type,
-    ta_data->backing, new_offset, new_length
-  );
+  size_t len = typedarray_view_live(ta_data) ? ta_data->length : 0, begin, end;
+  ant_value_t status = buffer_relative_index(js, args, nargs, 0, len, 0, &begin);
+  if (!is_err(status)) status = buffer_relative_index(js, args, nargs, 1, len, len, &end);
+  if (is_err(status)) return status;
 
-  if (__builtin_expect(ta_data->length_tracking, 0) && (nargs < 2 || vtype(args[1]) == kTypeUndefined) && !is_err(out)) {
-    TypedArrayData *out_data = buffer_get_typedarray_data(out);
-    out_data->length_tracking = true;
-    typedarray_view_refresh(out_data);
-  }
+  size_t new_length = end > begin ? end - begin : 0;
+  size_t new_offset = ta_data->byte_offset + begin * get_element_size(ta_data->type);
 
-  return out;
+  ArrayBufferData *backing = ta_data->backing;
+  ant_value_t buffer = js_get_slot(call_this, SLOT_DATA);
+  if (__builtin_expect(!is_object_type(buffer), 0)) buffer = create_arraybuffer_obj(js, backing);
+
+  // a fixed-length buffer that is not detached cannot have changed size since the clamping above
+  ant_value_t proto = typedarray_default_species(js, call_this, ta_data->type);
+  if (__builtin_expect(is_object_type(proto) && !backing->is_detached && !backing->resizable, 1))
+    return create_typed_array_with_buffer(js, ta_data->type, backing, new_offset, new_length, proto, buffer, false);
+
+  bool tracking = ta_data->length_tracking && (nargs < 2 || vtype(args[1]) == kTypeUndefined);
+  ant_value_t view_args[3] = { buffer, Ant_Value_FromNumber((double)new_offset), Ant_Value_FromNumber((double)new_length) };
+  return typedarray_species_create(js, call_this, ta_data->type, view_args, tracking ? 2 : 3);
 }
 
 // TypedArray.prototype.fill(value, start, end)
@@ -454,28 +401,23 @@ static ant_value_t js_typedarray_fill(ant_params_t) {
   TypedArrayData *ta_data = typedarray_live(call_this);
   if (!ta_data) return typedarray_this_error(js, call_this);
   
-  ssize_t len = (ssize_t)ta_data->length;
+  size_t len = ta_data->length, start, end;
   ant_value_t value = typedarray_coerce_value(js, ta_data, nargs > 0 ? args[0] : Ant_Value_Undefined);
   if (is_err(value)) return value;
 
   bool is_bigint = typedarray_type_is_bigint(ta_data->type);
   double num_value = is_bigint ? 0 : Ant_Value_AsNumberUnchecked(value);
 
-  ta_data = typedarray_live(call_this);
-  if (!ta_data) return typedarray_this_error(js, call_this);
-  ssize_t start = 0, end = len;
-  
-  if (nargs > 1 && vtype(args[1]) == kTypeNumber) start = (ssize_t)Ant_Value_AsNumberUnchecked(args[1]);
-  if (nargs > 2 && vtype(args[2]) == kTypeNumber) end = (ssize_t)Ant_Value_AsNumberUnchecked(args[2]);
-  
-  start = normalize_index(start, len);
-  end = normalize_index(end, len);
-  if (end > (ssize_t)ta_data->length) end = (ssize_t)ta_data->length;
-  if (end < start) end = start;
+  ant_value_t status = buffer_relative_index(js, args, nargs, 1, len, 0, &start);
+  if (!is_err(status)) status = buffer_relative_index(js, args, nargs, 2, len, len, &end);
+  if (is_err(status)) return status;
+
+  if (!typedarray_view_live(ta_data)) return typedarray_this_error(js, call_this);
+  if (end > ta_data->length) end = ta_data->length;
 
   if (is_bigint) {
-    for (ssize_t i = start; i < end; i++) {
-      ant_value_t write_result = typedarray_write_value(js, ta_data, (size_t)i, value);
+    for (size_t i = start; i < end; i++) {
+      ant_value_t write_result = typedarray_write_value(js, ta_data, i, value);
       if (is_err(write_result)) return write_result;
     }
     return call_this;
@@ -483,10 +425,10 @@ static ant_value_t js_typedarray_fill(ant_params_t) {
   
   uint8_t *data = ta_data->buffer->data + ta_data->byte_offset;
 
-  #define BUFFER_TA_FILL_INT(ctype, store) {                         \
-    ctype fill = store(num_value);                                   \
-    for (ssize_t i = start; i < end; i++) ((ctype *)data)[i] = fill; \
-    break;                                                           \
+  #define BUFFER_TA_FILL_INT(ctype, store) {                        \
+    ctype fill = store(num_value);                                  \
+    for (size_t i = start; i < end; i++) ((ctype *)data)[i] = fill; \
+    break;                                                          \
   }
   
   #define BUFFER_TA_FILL_FLOAT BUFFER_TA_FILL_INT
@@ -505,78 +447,76 @@ static ant_value_t js_typedarray_fill(ant_params_t) {
   return call_this;
 }
 
-// TypedArray.prototype.set(source, offset = 0)
-static ant_value_t js_typedarray_set(ant_params_t) {
-  if (nargs < 1) return js_mkerr(js, "set requires source argument");
+static ant_value_t typedarray_set_range_error(ant_t *js) {
+  return js_mkerr_typed(js, JS_ERR_RANGE, "offset is out of bounds");
+}
 
-  TypedArrayData *dst = typedarray_live(call_this);
-  if (!dst) return typedarray_this_error(js, call_this);
+static ant_value_t typedarray_set_from_typedarray(
+  ant_t *js, TypedArrayData *dst, TypedArrayData *src, double target_offset
+) {
+  if (typedarray_type_is_bigint(src->type) != typedarray_type_is_bigint(dst->type))
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot mix BigInt and other types, use explicit conversions");
+  if (target_offset > (double)dst->length || src->length > dst->length - (size_t)target_offset)
+    return typedarray_set_range_error(js);
 
-  ssize_t offset_i = 0;
-  if (nargs > 1 && vtype(args[1]) == kTypeNumber) offset_i = (ssize_t)Ant_Value_AsNumberUnchecked(args[1]);
-  if (offset_i < 0) return js_mkerr(js, "Offset out of bounds");
-  size_t offset = (size_t)offset_i;
-  if (offset > dst->length) return js_mkerr(js, "Offset out of bounds");
+  size_t offset = (size_t)target_offset, count = src->length;
+  uint8_t *dst_data = dst->buffer->data + dst->byte_offset + offset * get_element_size(dst->type);
+  const uint8_t *src_data = src->buffer->data + src->byte_offset;
 
-  ant_value_t src_val = args[0];
-  TypedArrayData *src_ta = buffer_get_typedarray_data(src_val);
-  if (src_ta && !typedarray_live(src_val)) return typedarray_this_error(js, src_val);
-
-  if (src_ta) {
-    if (typedarray_type_is_bigint(src_ta->type) != typedarray_type_is_bigint(dst->type))
-      return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot mix BigInt and other types, use explicit conversions");
-    size_t src_len = src_ta->length;
-    if (offset + src_len > dst->length) return js_mkerr_typed(js, JS_ERR_RANGE, "offset is out of bounds");
-
-    if (src_ta->type == dst->type) {
-      size_t el = get_element_size(dst->type);
-      uint8_t *dst_data = dst->buffer->data + dst->byte_offset + offset * el;
-      uint8_t *src_data = src_ta->buffer->data + src_ta->byte_offset;
-      memmove(dst_data, src_data, src_len * el);
-      return Ant_Value_Undefined;
-    }
-
-    for (size_t i = 0; i < src_len; i++) {
-      ant_value_t value = Ant_Value_Undefined;
-      if (!buffer_typedarray_data_read_index(js, src_ta, i, &value))
-        return js_mkerr(js, "Failed to read from source TypedArray");
-      ant_value_t write_result = typedarray_write_value(js, dst, offset + i, value);
-      if (is_err(write_result)) return write_result;
-    }
+  if (src->type == dst->type) {
+    memmove(dst_data, src_data, src->byte_length);
     return Ant_Value_Undefined;
   }
 
-  if (!is_special_object(src_val) && vtype(src_val) != kTypeString) {
-    return js_mkerr(js, "set source must be array-like or TypedArray");
+  uint8_t *snapshot = NULL;
+  if (typedarray_bytes_overlap(dst_data, count * get_element_size(dst->type), src_data, src->byte_length)) {
+    snapshot = malloc(src->byte_length);
+    if (!snapshot) return Ant_Error_CreateOutOfMemory(js);
+    memcpy(snapshot, src_data, src->byte_length);
+    src_data = snapshot;
   }
 
-  size_t src_len = 0;
-  if (vtype(src_val) == kTypeString) {
-    src_len = (size_t)vstrlen(js, src_val);
-  } else {
-    ant_value_t len_val = js_get(js, src_val, "length");
-    src_len = vtype(len_val) == kTypeNumber ? (size_t)Ant_Value_AsNumberUnchecked(len_val) : 0;
+  typedarray_convert_elements(dst->type, dst_data, src->type, src_data, count);
+  free(snapshot);
+  return Ant_Value_Undefined;
+}
+
+// TypedArray.prototype.set(source, offset = 0)
+static ant_value_t js_typedarray_set(ant_params_t) {
+  TypedArrayData *dst = buffer_get_typedarray_data(call_this);
+  if (!dst) return typedarray_this_error(js, call_this);
+
+  double offset = 0;
+  if (nargs > 1) {
+    ant_value_t status = buffer_to_integer(js, args[1], &offset);
+    if (is_err(status)) return status;
   }
 
-  if (offset + src_len > dst->length) return js_mkerr_typed(js, JS_ERR_RANGE, "offset is out of bounds");
+  if (offset < 0) return typedarray_set_range_error(js);
+  if (!typedarray_view_live(dst)) return typedarray_this_error(js, call_this);
 
-  for (size_t i = 0; i < src_len; i++) {
-    if (vtype(src_val) == kTypeString) {
-      ant_offset_t slen = 0;
-      ant_offset_t soff = vstr(js, src_val, &slen);
-      const unsigned char *sptr = (const unsigned char *)(uintptr_t)soff;
-      double value = 0;
-      if (i < (size_t)slen) value = sptr[i];
-      ant_value_t write_result = typedarray_write_value(js, dst, offset + i, Ant_Value_FromNumber(value));
-      if (is_err(write_result)) return write_result;
-    } else {
-      char idx[24];
-      size_t idx_len = uint_to_str(idx, sizeof(idx), (uint64_t)i);
-      idx[idx_len] = '\0';
-      ant_value_t elem = js_get(js, src_val, idx);
-      ant_value_t write_result = typedarray_write_value(js, dst, offset + i, elem);
-      if (is_err(write_result)) return write_result;
-    }
+  ant_value_t source = nargs > 0 ? args[0] : Ant_Value_Undefined;
+  TypedArrayData *src = buffer_get_typedarray_data(source);
+  if (src) return typedarray_view_live(src)
+    ? typedarray_set_from_typedarray(js, dst, src, offset)
+    : typedarray_this_error(js, source);
+
+  if (vtype(source) == kTypeUndefined || vtype(source) == kTypeNull)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot convert undefined or null to object");
+
+  size_t target_length = dst->length, count = 0;
+  if (offset <= (double)target_length && typedarray_store_dense_numbers(dst, (size_t)offset, source, target_length - (size_t)offset))
+    return Ant_Value_Undefined;
+
+  ant_value_t status = typedarray_array_like_length(js, source, &count);
+  if (is_err(status)) return status;
+  if (offset > (double)target_length || count > target_length - (size_t)offset) return typedarray_set_range_error(js);
+
+  for (size_t i = 0; i < count; i++) {
+    ant_value_t value = typedarray_array_like_get(js, source, i);
+    if (is_err(value)) return value;
+    ant_value_t written = typedarray_write_value(js, dst, (size_t)offset + i, value);
+    if (is_err(written)) return written;
   }
 
   return Ant_Value_Undefined;
@@ -587,28 +527,26 @@ static ant_value_t js_typedarray_copyWithin(ant_params_t) {
   TypedArrayData *ta = typedarray_live(call_this);
   if (!ta) return typedarray_this_error(js, call_this);
 
-  ssize_t len = (ssize_t)ta->length;
-  if (len <= 0) return call_this;
+  size_t len = ta->length, target, start, end;
+  ant_value_t status = buffer_relative_index(js, args, nargs, 0, len, 0, &target);
+  if (!is_err(status)) status = buffer_relative_index(js, args, nargs, 1, len, 0, &start);
+  if (!is_err(status)) status = buffer_relative_index(js, args, nargs, 2, len, len, &end);
+  if (is_err(status)) return status;
 
-  ssize_t target = 0, start = 0, end = len;
-  if (nargs > 0 && vtype(args[0]) == kTypeNumber) target = (ssize_t)Ant_Value_AsNumberUnchecked(args[0]);
-  if (nargs > 1 && vtype(args[1]) == kTypeNumber) start = (ssize_t)Ant_Value_AsNumberUnchecked(args[1]);
-  if (nargs > 2 && vtype(args[2]) == kTypeNumber) end = (ssize_t)Ant_Value_AsNumberUnchecked(args[2]);
-
-  target = normalize_index(target, len);
-  start = normalize_index(start, len);
-  end = normalize_index(end, len);
-  if (end < start) end = start;
-  if (target >= len || start >= len || end <= start) return call_this;
-
-  size_t count = (size_t)(end - start);
-  size_t max_to_end = (size_t)(len - target);
-  if (count > max_to_end) count = max_to_end;
+  size_t count = end > start ? end - start : 0;
+  if (count > len - target) count = len - target;
   if (count == 0) return call_this;
+
+  if (!typedarray_view_live(ta)) return typedarray_this_error(js, call_this);
+  if (__builtin_expect(ta->length < len, 0)) {
+    if (target >= ta->length || start >= ta->length) return call_this;
+    if (count > ta->length - target) count = ta->length - target;
+    if (count > ta->length - start) count = ta->length - start;
+  }
 
   size_t el = get_element_size(ta->type);
   uint8_t *base = ta->buffer->data + ta->byte_offset;
-  memmove(base + (size_t)target * el, base + (size_t)start * el, count * el);
+  memmove(base + target * el, base + start * el, count * el);
   return call_this;
 }
 
@@ -620,21 +558,16 @@ static ant_value_t js_typedarray_toReversed(ant_params_t) {
   
   size_t length = ta_data->length;
   size_t element_size = get_element_size(ta_data->type);
-  ArrayBufferData *new_buffer = create_array_buffer_data(js, length * element_size);
-  if (!new_buffer) return js_mkerr(js, "Failed to allocate new buffer");
-  
+  ant_value_t out = create_typed_array_for_length(js, ta_data->type, length, js->builtins.typedarray_protos[ta_data->type]);
+  if (is_err(out)) return out;
+
   uint8_t *src = ta_data->buffer->data + ta_data->byte_offset;
-  uint8_t *dst = new_buffer->data;
+  uint8_t *dst = buffer_get_typedarray_data(out)->buffer->data;
   
   for (size_t i = 0; i < length; i++) {
     memcpy(dst + i * element_size, src + (length - 1 - i) * element_size, element_size);
   }
-  
-  ant_value_t out = create_typed_array_like(
-    js, call_this, ta_data->type,
-    new_buffer, 0, length
-  ); free_array_buffer_data(js, new_buffer);
-  
+
   return out;
 }
 
@@ -862,15 +795,9 @@ static ant_value_t js_typedarray_toSorted(ant_params_t) {
     return js_mkerr_typed(js, JS_ERR_TYPE, "TypedArray.prototype.toSorted comparefn must be callable");
 
   size_t length = ta_data->length;
-  size_t element_size = get_element_size(ta_data->type);
-  ArrayBufferData *new_buffer = create_array_buffer_data(js, length * element_size);
-  if (!new_buffer) return js_mkerr(js, "Failed to allocate new buffer");
-
-  if (length) typedarray_sort_copy(ta_data, new_buffer->data, length, false);
-  ant_value_t result = create_typed_array_like(js, call_this, ta_data->type, new_buffer, 0, length);
-
-  free_array_buffer_data(js, new_buffer);
+  ant_value_t result = create_typed_array_for_length(js, ta_data->type, length, js->builtins.typedarray_protos[ta_data->type]);
   if (is_err(result)) return result;
+  if (length) typedarray_sort_copy(ta_data, buffer_get_typedarray_data(result)->buffer->data, length, false);
 
   if (vtype(comparefn) == kTypeUndefined) {
     ant_value_t sorted = typedarray_sort_default(js, buffer_get_typedarray_data(result));
@@ -886,36 +813,33 @@ static ant_value_t js_typedarray_toSorted(ant_params_t) {
 
 // TypedArray.prototype.with(index, value)
 static ant_value_t js_typedarray_with(ant_params_t) {
-  if (nargs < 2) return js_mkerr(js, "with requires index and value");
-  
   TypedArrayData *ta_data = typedarray_live(call_this);
   if (!ta_data) return typedarray_this_error(js, call_this);
-  
-  ssize_t index = (ssize_t)Ant_Value_AsNumberUnchecked(args[0]);
+
   size_t length = ta_data->length;
-  
-  if (index < 0) index = (ssize_t)length + index;
-  if (index < 0 || (size_t)index >= length) {
-    return js_mkerr(js, "Index out of bounds");
-  }
-  
-  size_t element_size = get_element_size(ta_data->type);
-  ArrayBufferData *new_buffer = create_array_buffer_data(js, length * element_size);
-  if (!new_buffer) return js_mkerr(js, "Failed to allocate new buffer");
-  
-  memcpy(new_buffer->data, ta_data->buffer->data + ta_data->byte_offset, length * element_size);
-  
-  ant_value_t out = create_typed_array_like(
-    js, call_this, ta_data->type,
-    new_buffer, 0, length
-  ); free_array_buffer_data(js, new_buffer);
+  double index;
+  ant_value_t status = buffer_to_integer(js, nargs > 0 ? args[0] : Ant_Value_Undefined, &index);
+  if (is_err(status)) return status;
+  if (index < 0) index += (double)length;
+
+  ant_value_t value = typedarray_coerce_value(js, ta_data, nargs > 1 ? args[1] : Ant_Value_Undefined);
+  if (is_err(value)) return value;
+
+  size_t live = typedarray_view_live(ta_data) ? ta_data->length : 0;
+  if (index < 0 || index >= (double)live) return js_mkerr_typed(js, JS_ERR_RANGE, "Index out of bounds");
+
+  ant_value_t out = create_typed_array_for_length(js, ta_data->type, length, js->builtins.typedarray_protos[ta_data->type]);
   if (is_err(out)) return out;
 
   TypedArrayData *out_ta = buffer_get_typedarray_data(out);
-  ant_value_t write_result = typedarray_write_value(js, out_ta, (size_t)index, args[1]);
-  if (is_err(write_result)) return write_result;
-  
-  return out;
+  size_t copied = live < length ? live : length;
+  memcpy(out_ta->buffer->data, ta_data->buffer->data + ta_data->byte_offset, copied * get_element_size(ta_data->type));
+
+  for (size_t i = copied; i < length && !is_err(status); i++)
+    status = typedarray_write_value(js, out_ta, i, Ant_Value_Undefined);
+  if (!is_err(status)) status = typedarray_write_value(js, out_ta, (size_t)index, value);
+
+  return is_err(status) ? status : out;
 }
 
 #define BUFFER_TA_JOIN_INT(ctype, load) written = (ctype)-1 < 0   \
@@ -945,14 +869,12 @@ static bool typedarray_join_reserve(char **buf, size_t *cap, size_t needed) {
   return true;
 }
 
-static ant_value_t typedarray_join_with(ant_t *js, ant_value_t this_val, const char *sep, size_t sep_len) {
-  TypedArrayData *ta_data = typedarray_live(this_val);
-  if (!ta_data) return typedarray_this_error(js, this_val);
-  
-  if (ta_data->length == 0) return js_mkstr(js, "", 0);
-  uint8_t *data = ta_data->buffer->data + ta_data->byte_offset;
-  
-  size_t len = ta_data->length;
+static ant_value_t typedarray_join_with(ant_t *js, TypedArrayData *ta_data, size_t len, const char *sep, size_t sep_len) {
+  if (len == 0) return js_mkstr(js, "", 0);
+
+  size_t live = typedarray_view_live(ta_data) ? ta_data->length : 0;
+  uint8_t *data = live ? ta_data->buffer->data + ta_data->byte_offset : NULL;
+
   size_t cap = len * 12;
   char *buf = malloc(cap);
   
@@ -968,6 +890,7 @@ static ant_value_t typedarray_join_with(ant_t *js, ant_value_t this_val, const c
     
     memcpy(buf + pos, sep, sep_here);
     pos += sep_here;
+    if (i >= live) continue;
 
     int written = 0;
     #define BUFFER_TYPED_ARRAY(name, ctor, ctype, kind, load, store) case TYPED_ARRAY_##name: BUFFER_TA_JOIN_##kind(ctype, load)
@@ -989,18 +912,22 @@ static ant_value_t typedarray_join_with(ant_t *js, ant_value_t this_val, const c
 #undef BUFFER_TA_JOIN_FLOAT
 #undef BUFFER_TA_JOIN_BIGINT
 
-// TypedArray.prototype.toString()
-static ant_value_t js_typedarray_toString(ant_params_t) {
-  return typedarray_join_with(js, call_this, ",", 1);
-}
-
 // TypedArray.prototype.join(separator)
 static ant_value_t js_typedarray_join(ant_params_t) {
+  TypedArrayData *ta_data = typedarray_live(call_this);
+  if (!ta_data) return typedarray_this_error(js, call_this);
+
+  size_t len = ta_data->length, sep_len = 1;
   const char *sep = ",";
-  size_t sep_len = 1;
-  if (nargs > 0 && vtype(args[0]) == kTypeString)
-    sep = js_getstr(js, args[0], &sep_len);
-  return typedarray_join_with(js, call_this, sep, sep_len);
+  ant_value_t sep_str = Ant_Value_Undefined;
+
+  if (nargs > 0 && vtype(args[0]) != kTypeUndefined) {
+    sep_str = js_template_to_string(js, args[0]);
+    if (is_err(sep_str)) return sep_str;
+    sep = js_getstr(js, sep_str, &sep_len);
+  }
+
+  return typedarray_join_with(js, ta_data, len, sep, sep_len);
 }
 
 typedef enum {
@@ -1008,20 +935,6 @@ typedef enum {
   TA_SEARCH_LAST_INDEX_OF,
   TA_SEARCH_INCLUDES,
 } typedarray_search_kind_t;
-
-static ant_value_t typedarray_search_from_index(ant_t *js, ant_value_t value, double *out) {
-  if (is_object_type(value) || vtype(value) == kTypeBuiltin) {
-    value = js_to_primitive(js, value, 2);
-    if (is_err(value)) return value;
-  }
-
-  if (vtype(value) == kTypeSymbol || vtype(value) == kTypeBigInt)
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot convert value to a number");
-
-  double number = js_to_number(js, value);
-  *out = isnan(number) ? 0 : trunc(number);
-  return Ant_Value_Undefined;
-}
 
 static inline bool typedarray_search_int(double needle, double lo, double hi, int64_t *out) {
   if (!(needle >= lo && needle <= hi) || needle != trunc(needle)) return false;
@@ -1110,7 +1023,7 @@ static ant_value_t typedarray_search(ant_native_params_t, ant_value_t call_this,
 
   double from = reverse ? (double)len - 1 : 0;
   if (nargs > 1) {
-    ant_value_t status = typedarray_search_from_index(js, args[1], &from);
+    ant_value_t status = buffer_to_integer(js, args[1], &from);
     if (is_err(status)) return status;
   }
 
@@ -1200,7 +1113,7 @@ void typedarray_define_methods(ant_t *js, ant_value_t typedarray_proto) {
   defmethod(js, typedarray_proto, "toReversed", 10, Ant_Function_Create(js_typedarray_toReversed));
   defmethod(js, typedarray_proto, "toSorted", 8, Ant_Function_CreateWithArity(js_typedarray_toSorted, 1));
   defmethod(js, typedarray_proto, "with", 4, Ant_Function_CreateWithArity(js_typedarray_with, 2));
-  defmethod(js, typedarray_proto, "toString", 8, Ant_Function_Create(js_typedarray_toString));
+  defmethod(js, typedarray_proto, "toString", 8, js_get(js, js->sym.array_proto, "toString"));
   defmethod(js, typedarray_proto, "join", 4, Ant_Function_CreateWithArity(js_typedarray_join, 1));
   defmethod(js, typedarray_proto, "indexOf", 7, Ant_Function_CreateWithArity(js_typedarray_indexOf, 1));
   defmethod(js, typedarray_proto, "lastIndexOf", 11, Ant_Function_CreateWithArity(js_typedarray_lastIndexOf, 1));
@@ -1222,11 +1135,6 @@ void typedarray_define_methods(ant_t *js, ant_value_t typedarray_proto) {
 }
 
 void typedarray_define_iterators(ant_t *js, ant_value_t typedarray_proto) {
-  js->builtins.typedarray_iter_proto = Ant_Object_CreateBare(js);
-  js_set_proto_init(js->builtins.typedarray_iter_proto, js->sym.iterator_proto);
-  defmethod(js, js->builtins.typedarray_iter_proto, "next", 4, Ant_Function_Create(ta_iter_next));
-  js_iter_register_advance(js, js->builtins.typedarray_iter_proto, advance_typedarray);
-
   defmethod(js, typedarray_proto, "values", 6, Ant_Function_Create(ta_values));
   defmethod(js, typedarray_proto, "keys", 4, Ant_Function_Create(ta_keys));
   defmethod(js, typedarray_proto, "entries", 7, Ant_Function_Create(ta_entries));

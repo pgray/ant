@@ -1,6 +1,7 @@
 #include "protectors.h"
 #include "realm.h"
 #include "internal.h"
+#include "modules/buffer.h"
 #include "silver/engine.h"
 
 typedef struct {
@@ -134,8 +135,10 @@ void ant_property_mutation_invalidate_slow(ant_t *js, ant_object_t *holder, cons
     return;
   }
 
-  if (__builtin_expect(ant_object_protector_holder(holder) & ANT_PROTECTOR_HOLDER_TYPED_ARRAY, 0) && key == js->intern.length)
-    ant_protector_break_all_realms(js, ANT_PROTECTOR_TYPED_ARRAY_LENGTH);
+  if (__builtin_expect(ant_object_protector_holder(holder) & ANT_PROTECTOR_HOLDER_TYPED_ARRAY, 0)) {
+    if (key == js->intern.length) ant_protector_break_all_realms(js, ANT_PROTECTOR_TYPED_ARRAY_LENGTH);
+    if (key == js->intern.constructor) ant_protector_break_all_realms(js, ANT_PROTECTOR_TYPED_ARRAY_SPECIES);
+  }
 
   if (!ant_object_protector_holder(holder) && holder->type_tag != kTypeArray && !ant_object_promise_state(holder)) return;
   if (!ant_property_key_breaks_protector(js, key)) return;
@@ -160,7 +163,18 @@ void ant_protector_break_all_realms(ant_t *js, uint32_t protectors) {
   for (ant_realm_t *realm = js->realms; realm; realm = realm->next) realm->protectors_invalid |= protectors;
 }
 
+// instances are compared with their intrinsic prototype instead
+void ant_typed_array_holder_proto_changed(ant_t *js, const ant_object_t *obj) {
+  if (obj->native_tag == BUFFER_TYPEDARRAY_NATIVE_TAG) return;
+  ant_protector_break_all_realms(js, ANT_PROTECTOR_TYPED_ARRAY_LENGTH | ANT_PROTECTOR_TYPED_ARRAY_SPECIES);
+}
+
 void ant_symbol_protectors_invalidate(ant_t *js, ant_object_t *holder, ant_offset_t sym_off) {
+  if (
+    (ant_object_protector_holder(holder) & ANT_PROTECTOR_HOLDER_TYPED_ARRAY) &&
+    sym_off == (ant_offset_t)vdata(js->sym.species_sym)
+  ) ant_protector_break_all_realms(js, ANT_PROTECTOR_TYPED_ARRAY_SPECIES);
+
   protector_view_t view = PROTECTOR_VIEW(js);
   protectors_apply_symbol(js, &view, holder, sym_off);
   if (!ant_realm_multiple(js) || js->realm->initializing) return;

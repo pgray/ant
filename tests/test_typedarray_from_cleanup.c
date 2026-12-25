@@ -6,25 +6,17 @@
 #include <assert.h>
 #include <stdlib.h>
 
-static bool fail_realloc;
 static unsigned root_calls, fail_root_at;
 
-static void *FailingRealloc(void *ptr, size_t size) {
-  if (fail_realloc) { fail_realloc = false; return NULL; }
-  return realloc(ptr, size);
-}
-
-static gc_temp_root_handle_t FailingTempRootAdd(gc_temp_root_scope_t *scope, ant_value_t value) {
-  if (++root_calls == fail_root_at) return (gc_temp_root_handle_t){0};
-  return gc_temp_root_add(scope, value);
+static bool FailingTempRootPush(gc_temp_root_scope_t *scope, ant_value_t value) {
+  if (++root_calls == fail_root_at) return false;
+  return gc_temp_root_push(scope, value);
 }
 
 // Inject failures only in this module's calls, without runtime test hooks.
-#define realloc FailingRealloc
-#define gc_temp_root_add FailingTempRootAdd
+#define gc_temp_root_push FailingTempRootPush
 #include "../src/modules/buffer/typedarray.c"
-#undef gc_temp_root_add
-#undef realloc
+#undef gc_temp_root_push
 
 static ant_value_t iterator, original_reason, close_reason;
 static unsigned next_calls, close_calls, item_limit;
@@ -51,11 +43,11 @@ static ant_value_t ThrowingMapper(ant_params_t) {
   return js_throw(js, original_reason);
 }
 
-enum { MAPPER, GROW, ITEM_ROOT, INITIAL_ROOT, RESULT_ROOT, NEXT, NORMAL };
+enum { MAPPER, FIRST_ROOT, LATER_ROOT, NEXT, NORMAL };
 
 static void CheckCleanup(ant_t *js, int failure, int close_kind) {
   next_calls = close_calls = root_calls = 0;
-  item_limit = failure == GROW ? 32 : 2;
+  item_limit = 2;
   fail_next = failure == NEXT;
   fail_close = close_kind != 0;
   if (close_kind == 2) {
@@ -65,16 +57,17 @@ static void CheckCleanup(ant_t *js, int failure, int close_kind) {
     js_set(js, iterator, "return", Ant_Function_Create(IteratorReturn));
   }
 
-  fail_realloc = failure == GROW;
-  fail_root_at = failure == INITIAL_ROOT ? 1 : failure == ITEM_ROOT ? 4 : failure == RESULT_ROOT ? 6 : 0;
+  fail_root_at = failure == FIRST_ROOT ? 1 : failure == LATER_ROOT ? 2 : 0;
   gc_temp_root_scope_t *previous_roots = js->temp_roots;
   ant_value_t args[] = { iterator, Ant_Function_Create(ThrowingMapper) };
-  ant_value_t result = js_typedarray_from(js, args, failure == MAPPER ? 2 : 1, TYPED_ARRAY_UINT8, "Uint8Array");
+  ant_value_t ctor = js_get(js, js->global, "Uint8Array");
+  ant_value_t result = js_typedarray_from(js, args, failure == MAPPER ? 2 : 1, ctor);
   assert(js->temp_roots == previous_roots);
-  bool closes = failure == MAPPER || failure == GROW || failure == ITEM_ROOT;
+
+  // the mapper runs after the iterator is done, so only a failed collection closes it
+  bool closes = failure == FIRST_ROOT || failure == LATER_ROOT;
   assert(close_calls == (closes ? 1 : 0));
-  assert(!fail_realloc);
-  if (fail_root_at) assert(root_calls >= fail_root_at);
+  assert(next_calls == (failure == NEXT ? 0 : closes ? fail_root_at : item_limit + 1));
   fail_root_at = 0;
 
   if (failure == NORMAL) {
@@ -87,7 +80,7 @@ static void CheckCleanup(ant_t *js, int failure, int close_kind) {
     if (failure == MAPPER || failure == NEXT) assert(reason == original_reason);
     else {
       ant_value_t message = js_get(js, reason, "message");
-      assert(vtype(message) == kTypeString && strcmp(js_getstr(js, message, NULL), "oom") == 0);
+      assert(vtype(message) == kTypeString && strcmp(js_getstr(js, message, NULL), "Memory allocation failed") == 0);
     }
     assert(!Ant_Exception_Pending(js));
   }

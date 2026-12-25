@@ -481,7 +481,10 @@ bool mir_emit_put_field_ic_fastpath(
                                MIR_new_mem_op(ctx, MIR_T_U32, 0, r_global_epoch, 0, 1)));
 
   mir_emit_value_to_objptr_or_jmp(ctx, fn, obj, optr, otag, slow);
-  if (ant_property_key_breaks_protector(js, atom->str) && !ant_property_key_is_protector(js, atom->str))
+  if (
+    atom->str == js->intern.constructor ||
+    (ant_property_key_breaks_protector(js, atom->str) && !ant_property_key_is_protector(js, atom->str))
+  )
     mir_emit_protector_holder_guard(ctx, fn, bc_off, ic_idx, optr, slow);
   MIR_append_insn(ctx, fn,
                   MIR_new_insn(ctx, MIR_MOV, MIR_new_reg_op(ctx, flags),

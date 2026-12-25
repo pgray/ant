@@ -481,7 +481,7 @@ __attribute__((noinline, cold))
 static void js_set_slot_proto_wb(ant_t *js, ant_object_t *ptr, ant_value_t val) {
   if (ant_object_proto(ptr) == val) return;
   ant_proto_watch_note_change(ptr);
-  ant_iterator_holder_proto_changed(js, ptr);
+  ant_protector_holder_proto_changed(js, ptr);
   ant_object_set_proto(js, ptr, val);
   gc_write_barrier(js, ptr, val);
   ant_ic_epoch_bump(js);
@@ -588,7 +588,7 @@ void js_set_proto(ant_t *js, ant_value_t obj, ant_value_t proto) {
   if (!ptr || ant_object_proto(ptr) == proto) return;
 
   ant_proto_watch_note_change(ptr);
-  ant_iterator_holder_proto_changed(js, ptr);
+  ant_protector_holder_proto_changed(js, ptr);
   ant_object_set_proto(js, ptr, proto);
   ant_absence_epoch_bump(js);
   ant_ic_epoch_bump(js);
