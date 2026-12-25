@@ -20,12 +20,8 @@ bool ant_hvf_vm_frame_handler(ant_hvf_vm_t *vm, uint8_t type, const unsigned cha
   return vm->frame_handler && vm->frame_handler(type, payload, len, vm->frame_handler_user);
 }
 
-int ant_hvf_vm_image_fd(const ant_hvf_vm_t *vm) {
-  return vm->image_fd;
-}
-
-uint64_t ant_hvf_vm_image_sectors(const ant_hvf_vm_t *vm) {
-  return vm->image_sectors;
+const ant_disk_t *ant_hvf_vm_disk(const ant_hvf_vm_t *vm) {
+  return vm->disk;
 }
 
 int ant_hvf_check_file(const char *kind, const char *path, off_t *size_out) {

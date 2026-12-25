@@ -286,17 +286,17 @@ executable(
 
 sandbox_tests = []
 if sandbox_supported and darwin_hvf_supported
-  sandbox_tests += ['net-packets', 'virtio-blk', 'virtio-rng', 'pci', 'mmio', 'vsock-queue']
+  sandbox_tests += ['net-packets', 'virtio-rng', 'pci', 'mmio', 'vsock-queue']
 endif
 if sandbox_supported and (darwin_hvf_supported or host_machine.system() == 'linux')
-  sandbox_tests += ['9p']
+  sandbox_tests += ['9p', 'virtio-blk']
 endif
 
 foreach name : sandbox_tests
   executable(
     'test-sandbox-' + name,
     files(tests_root / 'sandbox' / name.replace('-', '_') + '.c'),
-    dependencies: name == '9p' ? libant_dep : sandbox_vm_dep,
+    dependencies: ['9p', 'virtio-blk'].contains(name) ? libant_dep : sandbox_vm_dep,
     build_by_default: false
   )
 endforeach

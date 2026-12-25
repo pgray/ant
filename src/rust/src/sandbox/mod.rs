@@ -3,6 +3,8 @@ pub mod blk;
 #[cfg(all(feature = "sandbox", not(test)))]
 pub mod bus;
 #[cfg(feature = "sandbox")]
+pub mod disk;
+#[cfg(feature = "sandbox")]
 pub mod errno;
 #[cfg(feature = "sandbox")]
 pub mod guest;

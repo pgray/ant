@@ -316,7 +316,7 @@ static void ant_hvf_session_cleanup(ant_hvf_session_t *session, int *rc_inout) {
     if (rc == 0) rc = destroy_rc;
   }
   
-  if (vm->image_fd >= 0) close(vm->image_fd);
+  ant_disk_close(vm->disk);
   if (vm->host_mem && vm->host_mem != MAP_FAILED) munmap(vm->host_mem, vm->mem_size);
   
   ant_devices_free(vm->devices);
@@ -353,9 +353,7 @@ static int ant_hvf_session_create(const ant_sandbox_vm_config_t *config, void **
   
   vm->mem_size = config->memory_size ? (size_t)config->memory_size : ANT_SANDBOX_DEFAULT_MEMORY_SIZE;
   vm->mem_size = ant_align_page(vm->mem_size);
-  vm->image_fd = -1;
   
-  vm->image_sectors = (uint64_t)image_size / 512ull;
   vm->net_enabled = config->network_enabled;
   vm->net_forwards = config->forwards;
   vm->net_forward_count = config->forward_count;
@@ -449,11 +447,8 @@ static int ant_hvf_session_create(const ant_sandbox_vm_config_t *config, void **
     if (rc != 0) goto fail;
   }
 
-  vm->image_fd = open(config->image_path, O_RDWR);
-  if (vm->image_fd < 0) {
-    rc = -errno;
-    goto fail;
-  }
+  rc = ant_disk_open(config->image_path, &vm->disk);
+  if (rc != 0) goto fail;
   
   ant_hvf_verbosef(vm, "opened disk image (%lld bytes)", (long long)image_size);
   vm->host_mem = mmap(NULL, vm->mem_size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);

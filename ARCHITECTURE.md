@@ -36,6 +36,8 @@ meant to answer "where should this change live?" before anyone starts editing.
   loader. Everything the guest can talk to (virtio devices, PCI routing, the
   user-mode NAT, the 9p server) is Rust in `src/rust/src/sandbox`; C holds
   opaque handles and calls it through the generated `ant_sandbox_devices.h`.
+  Every sandbox shares the cached disk image, so it is only opened read-only;
+  guest disk writes go to a per-session overlay (`disk.rs`).
   Meson defines `ANT_HAVE_SANDBOX` where the sandbox is built. Windows builds,
   `-Dsandbox=disabled` builds and the `ant-runtime` binary have no sandbox code
   and no `ant:sandbox` module.

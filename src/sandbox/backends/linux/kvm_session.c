@@ -186,7 +186,7 @@ static void ant_kvm_session_cleanup(ant_kvm_session_t *session, int *rc_inout) {
   if (vm->gic_fd >= 0) close(vm->gic_fd);
   if (vm->vm_fd >= 0) close(vm->vm_fd);
   if (vm->kvm_fd >= 0) close(vm->kvm_fd);
-  if (vm->image_fd >= 0) close(vm->image_fd);
+  ant_disk_close(vm->disk);
   if (vm->host_mem && vm->host_mem != MAP_FAILED) munmap(vm->host_mem, vm->mem_size);
   
   ant_devices_free(vm->devices);
@@ -224,9 +224,8 @@ static int ant_kvm_session_create(const ant_sandbox_vm_config_t *config, void **
   if (!config || !session_out) return -EINVAL;
   *session_out = NULL;
 
-  off_t image_size = 0;
   off_t kernel_size = 0;
-  int rc = ant_hvf_check_file("image", config->image_path, &image_size);
+  int rc = ant_hvf_check_file("image", config->image_path, NULL);
   if (rc != 0) return rc;
   
   rc = ant_hvf_check_file("kernel", config->kernel_path, &kernel_size);
@@ -260,10 +259,8 @@ static int ant_kvm_session_create(const ant_sandbox_vm_config_t *config, void **
   vm->vm_fd = -1;
   vm->vcpu_fd = -1;
   vm->gic_fd = -1;
-  vm->image_fd = -1;
   vm->mem_size = (size_t)requested_memory;
   vm->mem_size = ant_align_page(vm->mem_size);
-  vm->image_sectors = (uint64_t)image_size / 512ull;
   vm->net_enabled = config->network_enabled;
   vm->net_forwards = config->forwards;
   vm->net_forward_count = config->forward_count;
@@ -311,11 +308,8 @@ static int ant_kvm_session_create(const ant_sandbox_vm_config_t *config, void **
     if (rc != 0) goto fail;
   }
 
-  vm->image_fd = open(config->image_path, O_RDWR);
-  if (vm->image_fd < 0) {
-    rc = -errno;
-    goto fail;
-  }
+  rc = ant_disk_open(config->image_path, &vm->disk);
+  if (rc != 0) goto fail;
 
   vm->host_mem = mmap(NULL, vm->mem_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
   if (vm->host_mem == MAP_FAILED) {

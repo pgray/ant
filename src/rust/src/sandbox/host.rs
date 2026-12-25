@@ -1,4 +1,5 @@
 use super::bus::Bus;
+use super::disk::CowDisk;
 use super::guest::ffi::Vm;
 use core::ffi::{c_char, c_int, c_void};
 
@@ -6,8 +7,7 @@ use core::ffi::{c_char, c_int, c_void};
 extern "C" {
   pub(crate) fn ant_hvf_vm_devices(vm: *const Vm) -> *mut Bus;
   pub(crate) fn ant_hvf_guest_ptr(vm: *mut Vm, guest_addr: u64, len: usize) -> *mut c_void;
-  pub(crate) fn ant_hvf_vm_image_fd(vm: *const Vm) -> c_int;
-  pub(crate) fn ant_hvf_vm_image_sectors(vm: *const Vm) -> u64;
+  pub(crate) fn ant_hvf_vm_disk(vm: *const Vm) -> *const CowDisk;
   pub(crate) fn ant_hvf_vm_verbose(vm: *const Vm) -> bool;
   pub(crate) fn ant_hvf_verbose(vm: *mut Vm, message: *const c_char);
   pub(crate) fn ant_hvf_wake_vcpu(vm: *mut Vm);

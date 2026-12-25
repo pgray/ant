@@ -45,8 +45,8 @@ struct ant_hvf_vm {
   void *host_mem;
   size_t mem_size;
   uint64_t kernel_entry;
-  uint64_t image_sectors;
   ant_devices_t *devices;
+  ant_disk_t *disk;
 
   hv_vcpu_t vcpu;
   hv_vcpu_exit_t *vcpu_exit;
@@ -71,7 +71,6 @@ struct ant_hvf_vm {
   uint64_t last_exit_ipa;
   uint64_t last_exit_va;
 
-  int image_fd;
   unsigned int timeout_ms;
   unsigned int boot_timeout_ms;
   unsigned int cpu_time_ms;

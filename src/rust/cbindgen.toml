@@ -15,3 +15,4 @@ exclude = ["Vm"]
 "Handle" = "ant_hvf_virtio_device_t"
 "Bus" = "ant_devices_t"
 "Builder" = "ant_net_builder_t"
+"CowDisk" = "ant_disk_t"

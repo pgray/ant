@@ -8,7 +8,7 @@ const T_FLUSH: u32 = 4;
 const S_OK: u8 = 0;
 const S_IOERR: u8 = 1;
 const S_UNSUPP: u8 = 2;
-const SECTOR_SIZE: u64 = 512;
+pub(crate) const SECTOR_SIZE: u64 = 512;
 const QUEUE_SIZE: usize = 64;
 const SEG_MAX: u32 = QUEUE_SIZE as u32 - 2;
 const CONFIG_LEN: usize = 24;
@@ -169,72 +169,23 @@ pub(crate) fn request<M: GuestMemory, D: Disk>(mem: &M, disk: &D, desc_base: u64
 #[cfg(not(test))]
 pub(crate) mod ffi {
   use super::*;
-  use crate::sandbox::errno::{to_c, Errno};
+  use crate::sandbox::errno::to_c;
   use crate::sandbox::guest::ffi::{Vm, VmMemory};
+  use crate::sandbox::host::ant_hvf_vm_disk;
   use crate::sandbox::virtio::ffi::{notify_queue, Handle};
-  use crate::sandbox::host::{ant_hvf_vm_image_fd, ant_hvf_vm_image_sectors};
   use core::ffi::c_int;
-
-
-  struct Image {
-    fd: c_int,
-    sectors: u64,
-  }
-
-  impl Image {
-    unsafe fn of(vm: *const Vm) -> Self {
-      Self { fd: ant_hvf_vm_image_fd(vm), sectors: ant_hvf_vm_image_sectors(vm) }
-    }
-  }
-
-  fn retry(mut call: impl FnMut() -> isize) -> Result<usize> {
-    loop {
-      let n = call();
-      if n >= 0 {
-        return Ok(n as usize);
-      }
-      let err = std::io::Error::last_os_error();
-      if err.kind() != std::io::ErrorKind::Interrupted {
-        return Err(Errno::from_io(&err));
-      }
-    }
-  }
-
-  unsafe impl Disk for Image {
-    fn sectors(&self) -> u64 {
-      self.sectors
-    }
-
-    unsafe fn read_at(&self, dest: *mut u8, len: usize, off: u64) -> Result<usize> {
-      retry(|| libc::pread(self.fd, dest.cast(), len, off as libc::off_t))
-    }
-
-    unsafe fn write_at(&self, src: *const u8, len: usize, off: u64) -> Result<usize> {
-      retry(|| libc::pwrite(self.fd, src.cast(), len, off as libc::off_t))
-    }
-
-    fn sync(&self) -> Result<()> {
-      if unsafe { libc::fsync(self.fd) } == 0 {
-        Ok(())
-      } else {
-        Err(Errno::last())
-      }
-    }
-  }
 
   #[no_mangle]
   pub unsafe extern "C" fn ant_hvf_virtio_blk_config(vm: *const Vm, cfg: *mut u8, cfg_len: usize) {
     if cfg.is_null() || cfg_len < CONFIG_LEN {
       return;
     }
-    let bytes = config(ant_hvf_vm_image_sectors(vm));
+    let bytes = config(ant_hvf_vm_disk(vm).as_ref().map_or(0, |disk| disk.sectors()));
     let out = core::slice::from_raw_parts_mut(cfg, CONFIG_LEN);
     out[0..8].copy_from_slice(&bytes[0..8]);
     out[12..16].copy_from_slice(&bytes[12..16]);
     out[20..24].copy_from_slice(&bytes[20..24]);
   }
-
-
 
   #[no_mangle]
   pub unsafe extern "C" fn ant_hvf_virtio_blk_request(
@@ -244,13 +195,14 @@ pub(crate) mod ffi {
     head: u16,
     used_len: *mut u32,
   ) -> c_int {
-    to_c(request(&VmMemory(vm), &Image::of(vm), desc_base, queue_size, head).map(|len| *used_len = len))
+    let Some(disk) = ant_hvf_vm_disk(vm).as_ref() else { return to_c(Err(EIO)) };
+    to_c(request(&VmMemory(vm), disk, desc_base, queue_size, head).map(|len| *used_len = len))
   }
 
   pub(crate) unsafe fn ant_hvf_virtio_blk_notify(vm: *mut Vm, dev: *mut Handle) -> c_int {
     let mem = VmMemory(vm);
-    let image = Image::of(vm);
-    notify_queue(vm, dev, 0, |desc_base, queue_size, head| request(&mem, &image, desc_base, queue_size, head))
+    let Some(disk) = ant_hvf_vm_disk(vm).as_ref() else { return to_c(Err(EIO)) };
+    notify_queue(vm, dev, 0, |desc_base, queue_size, head| request(&mem, disk, desc_base, queue_size, head))
   }
 }
 
