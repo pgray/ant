@@ -151,7 +151,7 @@ void parse_formal_params(sv_parser_t *p, sv_ast_t *fn, uint8_t close);
 void push_arrow_params_from_expr(sv_parser_t *p, sv_ast_t *fn, sv_ast_t *expr);
 void sv_parse_stmt_list(sv_parser_t *p, sv_ast_list_t *out, bool stop_at_rbrace, bool directive_ctx, bool module_items);
 
-unsigned scope_facts_eval_yield(const sv_ast_list_t *list, unsigned found);
+unsigned scope_facts_eval_yield(ant_t *js, const sv_ast_list_t *list, unsigned found);
 const char *bigint_key_decimal(ant_t *js, const char *lit, uint32_t len, uint32_t *out_len);
 
 static inline bool regex_line_terminator_at(const char *code, ant_offset_t len, ant_offset_t pos) {

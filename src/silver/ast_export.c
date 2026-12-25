@@ -9,6 +9,7 @@
 #include "gc/roots.h"
 #include "internal.h"
 #include "silver/ast.h"
+#include "silver/call.h"
 #include "tokens.h"
 
 _Pragma("clang attribute push(__attribute__((minsize)), apply_to = function)")
@@ -388,6 +389,11 @@ static syntax_exported_t syntax_export_node(
   syntax_role_t role
 ) {
   if (!node) return syntax_none();
+  if (__builtin_expect(sv_check_c_stack_overflow(ctx->js), 0)) {
+    if (!Ant_Exception_Pending(ctx->js)) js_mkerr_typed(ctx->js, JS_ERR_RANGE, "Maximum call stack size exceeded");
+    ctx->failed = true;
+    return syntax_none();
+  }
 
   if (role == SYNTAX_ROLE_STATEMENT && sv_ast_can_be_expression_statement(node)) {
     syntax_exported_t expression = syntax_export_node(ctx, node, SYNTAX_ROLE_EXPRESSION);
@@ -847,8 +853,9 @@ ant_value_t sv_ast_export_public(
   if (!ctx.failed) syntax_set_str(&ctx, root.value, "sourceType", source_type);
 
   ant_value_t result = root.value;
-  if (ctx.failed)
-    result = js_mkerr_typed(js, JS_ERR_INTERNAL, "ant:syntax could not export the syntax tree");
+  if (ctx.failed) result = Ant_Exception_Pending(js)
+    ? Ant_Exception_Current(js)
+    : js_mkerr_typed(js, JS_ERR_INTERNAL, "ant:syntax could not export the syntax tree");
 
   gc_temp_root_scope_end(&ctx.roots);
   free(ctx.utf16_at);

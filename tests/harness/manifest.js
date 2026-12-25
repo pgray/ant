@@ -696,6 +696,7 @@ export function targets() {
     'test_primitive_ic_invalidation.cjs',
     'test_primitive_proto_setter_throw.cjs',
     'test_parser_chain_depth.cjs',
+    'test_parser_deep_nesting.cjs',
     'test_private_destructure_targets.cjs',
     'test_process_env_proxy.cjs',
     'test_process_exit_code.cjs',

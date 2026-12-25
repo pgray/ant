@@ -272,7 +272,7 @@ static void note_body_write(body_writes_t *writes, const sv_ast_t *node, unsigne
 }
 
 static unsigned ast_scope_facts(
-  const sv_ast_t *node, unsigned want, bool in_arrow, this_props_t *props, body_writes_t *writes, unsigned write_flags
+  ant_t *js, const sv_ast_t *node, unsigned want, bool in_arrow, this_props_t *props, body_writes_t *writes, unsigned write_flags
 ) {
   if (!node) return 0;
   if (props && props->count > ANT_INOBJ_LARGE_SLOTS) {
@@ -280,6 +280,10 @@ static unsigned ast_scope_facts(
     props = NULL;
   }
   if (!want && !props && !writes) return 0;
+  if (__builtin_expect(sv_check_c_stack_overflow(js), 0)) {
+    if (!Ant_Exception_Pending(js)) js_mkerr_typed(js, JS_ERR_RANGE, "Maximum call stack size exceeded");
+    return 0;
+  }
   unsigned found = 0;
 
   switch (node->type) {
@@ -342,7 +346,7 @@ static unsigned ast_scope_facts(
   for (const sv_ast_t *child; (child = sv_ast_next_child(&it));) {
     if (found == want && !props && !writes) break;
     unsigned flags = writes ? write_flags | sv_ast_child_write_flags(node, &it) : 0;
-    found |= ast_scope_facts(child, want & ~found, in_arrow, props, writes, flags);
+    found |= ast_scope_facts(js, child, want & ~found, in_arrow, props, writes, flags);
   }
   
   return found;
@@ -355,7 +359,7 @@ static constexpr unsigned SCOPE_ALL = SCOPE_ARGUMENTS | SCOPE_NEW_TARGET | SCOPE
 
 static unsigned body_facts(ant_t *js, sv_ast_t *fn, unsigned want, this_props_t *props) {
   body_writes_t writes = {.js = js};
-  unsigned facts = ast_scope_facts(ast_body(fn), want, false, props, &writes, 0);
+  unsigned facts = ast_scope_facts(js, ast_body(fn), want, false, props, &writes, 0);
   ast_function_mut(fn)->body_writes_known = !writes.failed;
   ast_function_mut(fn)->body_writes = writes.items;
   ast_function_mut(fn)->body_write_count = writes.count;
@@ -373,7 +377,7 @@ void finish_func(ant_t *js, sv_ast_t *fn) {
   
   unsigned params = 0;
   for (int i = 0; i < ast_argc(fn) && params != SCOPE_ALL; i++)
-    params |= ast_scope_facts(ast_arg(fn, i), SCOPE_ALL & ~params, false, NULL, NULL, 0);
+    params |= ast_scope_facts(js, ast_arg(fn, i), SCOPE_ALL & ~params, false, NULL, NULL, 0);
   unsigned facts = body | params;
 
   bool length_only = (facts & (SCOPE_ARGUMENTS | SCOPE_EVAL)) == SCOPE_ARGUMENTS && ast_arguments_length_only(ast_body(fn), false, false);
@@ -387,10 +391,10 @@ void finish_func(ant_t *js, sv_ast_t *fn) {
   fn->flags |= SCOPE_FACTS_FLAGS(facts);
 }
 
-unsigned scope_facts_eval_yield(const sv_ast_list_t *list, unsigned found) {
+unsigned scope_facts_eval_yield(ant_t *js, const sv_ast_list_t *list, unsigned found) {
   const unsigned want = SCOPE_ARGUMENTS | SCOPE_EVAL | SCOPE_YIELD;
   for (int i = 0; list && i < list->count && found != want; i++)
-    found |= ast_scope_facts(list->items[i], want & ~found, false, NULL, NULL, 0);
+    found |= ast_scope_facts(js, list->items[i], want & ~found, false, NULL, NULL, 0);
   return SCOPE_FACTS_FLAGS(found);
 }
 
@@ -435,7 +439,7 @@ sv_ast_t *finish_arrow(sv_parser_t *p, sv_ast_t *fn) {
   check_retroactive_strict(p, fn);
   const unsigned want = SCOPE_ARGUMENTS | SCOPE_EVAL | SCOPE_YIELD;
   unsigned facts = body_facts(p->js, fn, want, NULL);
-  fn->flags |= scope_facts_eval_yield(ast_args(fn), facts);
+  fn->flags |= scope_facts_eval_yield(p->js, ast_args(fn), facts);
   return fn;
 }
 

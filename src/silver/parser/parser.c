@@ -244,9 +244,9 @@ static sv_ast_t *parse_program(
   if (p->lx.strict) program->flags |= FN_PARSE_STRICT;
   if (program_has_module_syntax(program)) program->flags |= FN_MODULE_SYNTAX;
 
-  program->flags |= scope_facts_eval_yield(ast_args(program), 0);
+  program->flags |= scope_facts_eval_yield(js, ast_args(program), 0);
   program->op = p->program_syntax;
-  return program;
+  return Ant_Exception_Pending(js) ? NULL : program;
 }
 
 static sv_ast_t *parse_detect(ant_t *js, const char *code, ant_offset_t clen, bool strict) {
@@ -299,9 +299,9 @@ sv_ast_t *sv_parse_expression(ant_t *js, const char *code, ant_offset_t clen) {
   if (!expr || Ant_Exception_Pending(js) || sv_lexer_next(&p->lx) != TOK_EOF) return NULL;
 
   sv_ast_list_push(js, ast_args_mut(program), expr);
-  program->flags |= scope_facts_eval_yield(ast_args(program), 0);
+  program->flags |= scope_facts_eval_yield(js, ast_args(program), 0);
   program->op = p->program_syntax;
-  return program;
+  return Ant_Exception_Pending(js) ? NULL : program;
 }
 
 sv_ast_t *sv_parse_function_body(ant_t *js, const char *code, ant_offset_t clen, bool strict) {
@@ -337,7 +337,7 @@ sv_ast_t *sv_parse_function_parts(ant_t *js, const sv_function_parts_t *parts) {
   if (Ant_Exception_Pending(js)) return NULL;
 
   finish_func(js, fn);
-  return fn;
+  return Ant_Exception_Pending(js) ? NULL : fn;
 }
 
 void sv_parse_unexpected_token(sv_parser_t *p) {
