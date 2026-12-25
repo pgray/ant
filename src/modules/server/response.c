@@ -86,6 +86,12 @@ static bool response_end_stream(server_request_t *req, server_write_action_t act
   return response_flush(req, action);
 }
 
+// closing without the final chunk is what tells the client that the body is incomplete
+static void response_abort_stream(server_request_t *req, const char *message) {
+  server_network_fail(req, message);
+  response_flush(req, SERVER_WRITE_CLOSE);
+}
+
 static bool response_chunk_ready(server_request_t *req) {
   ant_t *js = req->server->js;
   ant_value_t stream = js_get_slot(req->response_obj, SLOT_RESPONSE_BODY_STREAM);
@@ -132,7 +138,7 @@ static void response_write_chunk(server_request_t *req, ant_value_t result) {
   if (!response_chunk_bytes(js, js_get(js, result, "value"), &chunk, &chunk_len)) {
     server_log_error("Response body stream chunk must be a string, Blob, ArrayBuffer, DataView, or TypedArray");
     server_response_cancel_body(req, "Invalid response body chunk");
-    response_end_stream(req, SERVER_WRITE_CLOSE);
+    response_abort_stream(req, "Invalid response body chunk");
     return;
   }
 
@@ -164,7 +170,10 @@ static ant_value_t response_on_chunk_error(ant_params_t) {
   if (!req) return Ant_Value_Undefined;
 
   req->response_read_promise = Ant_Value_Undefined;
-  response_end_stream(req, SERVER_WRITE_CLOSE);
+  if (server_conn_writable(req)) {
+    print_error_value(req->server->js, nargs > 0 ? args[0] : Ant_Value_Undefined, Ant_Value_Undefined, NULL);
+    response_abort_stream(req, "Response body stream failed");
+  }
   server_request_release(req);
 
   return Ant_Value_Undefined;
