@@ -19,7 +19,7 @@ const tampered = Buffer.from('a tampered build!!');
 assert.strictEqual(release.length, tampered.length);
 
 const entry = (target, extra) => ({ target, version: '999.0.fixture.0', artifact: { size_in_bytes: release.length }, ...extra });
-const asset = (target, digest) => ({ name: 'ant-' + target + (target.startsWith('windows-') ? '.exe' : ''), digest });
+const asset = (target, digest, url) => ({ name: 'ant-' + target + (target.startsWith('windows-') ? '.exe' : ''), digest, browser_download_url: url });
 
 let served;
 let requests;
@@ -38,9 +38,11 @@ const server = http.createServer((req, res) => {
       if (!req.headers['user-agent']) return send(403, 'the GitHub API requires a user agent');
       if (served.api === undefined) return send(404, '{"message":"Not Found"}');
       return send(200, JSON.stringify({
-        assets: [{ name: 'ant-sandbox-x64.img', digest: sha256('other') }, ...targets.map(target => asset(target, served.api))],
+        assets: [{ name: 'ant-sandbox-x64.img', digest: sha256('other') }, ...targets.map(target => asset(target, served.api, `${base}/release-asset`))],
       }));
     case '/ant':
+      return send(200, served.rebuilt ?? served.body);
+    case '/release-asset':
       return send(200, served.body);
     default:
       return send(404, 'missing');
@@ -98,8 +100,9 @@ async function main() {
     await check('manifest digest mismatch', { manifest: good, body: tampered }, false, /checksum mismatch/);
 
     const api = await check('release digest', { api: good }, true, /Upgraded successfully/);
-    assert.deepStrictEqual(api.requests, ['/manifest', '/api/tags/v999.0.fixture.0', '/ant']);
+    assert.deepStrictEqual(api.requests, ['/manifest', '/api/tags/v999.0.fixture.0', '/release-asset']);
     assert.doesNotMatch(api.output, /checksum/);
+    await check('manifest serves another build', { api: good, rebuilt: tampered }, true, /Upgraded successfully/);
     await check('upper-case digest', { api: 'sha256:' + good.slice(7).toUpperCase() }, true, /Upgraded successfully/);
     await check('release digest mismatch', { api: good, body: tampered }, false, /checksum mismatch/);
 

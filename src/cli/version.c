@@ -261,9 +261,10 @@ static int ant_fetch_latest(
   return rc;
 }
 
-// GitHub publishes a digest for every release asset. Leaves latest->digest empty
-// when the release, the asset or its digest does not exist.
-static int ant_fetch_release_digest(ant_latest_info_t *latest, char *err, size_t err_len) {
+// GitHub publishes a digest for every release asset. The manifest may serve another
+// build of the same version, so take the asset along with its digest. Changes
+// nothing when the release, the asset or its digest does not exist.
+static int ant_select_release_asset(ant_latest_info_t *latest, char *err, size_t err_len) {
   const char *base = ant_release_api_url();
   char url[2048];
   if (!base) return 0;
@@ -289,7 +290,13 @@ static int ant_fetch_release_digest(ant_latest_info_t *latest, char *err, size_t
 
     const char *suffix = name + 4 + target_len;
     if (suffix[0] && strcmp(suffix, ".exe") != 0) continue;
+    const char *asset_url = ant_manifest_string(asset, "browser_download_url");
+    if (!asset_url || strlen(asset_url) >= sizeof(latest->download_url)) break;
     ok = ant_copy_digest(asset, latest->digest);
+    if (ok && latest->digest[0]) {
+      memcpy(latest->download_url, asset_url, strlen(asset_url) + 1);
+      latest->size = ant_manifest_uint(asset, "size");
+    }
     break;
   }
 
@@ -659,6 +666,11 @@ int ant_upgrade(int argc, char **argv) {
     return EXIT_SUCCESS;
   }
 
+  if (!latest.digest[0] && !use_canary && ant_select_release_asset(&latest, err, sizeof(err)) != 0) {
+    fprintf(stderr, "ant upgrade: %s\n", err);
+    return EXIT_FAILURE;
+  }
+
   bool downgrade = ant_latest_is_older(&latest, use_canary);
   crprintf("Found %s version <green>%s</>\n\n", channel_label, latest.version);
   crprintf("Downloading <bright_green>%s</>\n", latest.download_url);
@@ -666,10 +678,6 @@ int ant_upgrade(int argc, char **argv) {
     downgrade ? "downgrading" : "upgrading", use_canary ? "canary " : "", latest.version);
   fflush(stdout);
 
-  if (!latest.digest[0] && !use_canary && ant_fetch_release_digest(&latest, err, sizeof(err)) != 0) {
-    fprintf(stderr, "ant upgrade: %s\n", err);
-    return EXIT_FAILURE;
-  }
   if (!latest.digest[0]) crfprintf(stderr, "<yellow>warning</>: no checksum is published for this build, so it cannot be verified\n");
 
   char install_path[4096];
