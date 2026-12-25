@@ -313,6 +313,9 @@ void esm_loader_cache_cleanup(ant_t *js) {
   ant_esm_state_t *st = js ? js->modules.state : NULL;
   if (!st) return;
 
+  free(st->resolve_failure.message);
+  st->resolve_failure = (esm_resolve_failure_t){0};
+
   esm_package_json_cache_entry_t *pkg_current, *pkg_tmp;
   HASH_ITER(hh, st->package_json_cache, pkg_current, pkg_tmp) {
     HASH_DEL(st->package_json_cache, pkg_current);

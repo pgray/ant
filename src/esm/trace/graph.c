@@ -304,6 +304,10 @@ static int trace_resolve_dep(trace_ctx_t *ctx, uint32_t parent_idx, const trace_
     dep->is_require ? esm_resolve_path_require : esm_resolve_path
   );
   free(file_url_path);
+  if (resolved && esm_find_builtin(ctx->js, resolved, strlen(resolved)).kind != ANT_BUILTIN_NAME_NONE) {
+    free(resolved);
+    resolved = NULL;
+  }
   if (!resolved) return trace_resolve_missing(ctx, parent_path, dep);
 
   if (trace_has_suffix(resolved, ".node") && trace_resolve_native(ctx, parent_path, dep, resolved) != 0) {

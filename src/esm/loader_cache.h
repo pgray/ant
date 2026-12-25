@@ -7,6 +7,11 @@
 
 struct ant_bundle;
 
+typedef struct {
+  const char *code;
+  char *message;
+} esm_resolve_failure_t;
+
 struct ant_esm_state {
   const struct ant_bundle *bundle;
   struct esm_module *modules;
@@ -20,6 +25,7 @@ struct ant_esm_state {
   int dynamic_import_depth;
   int require_depth;
   
+  esm_resolve_failure_t resolve_failure;
   uint32_t evaluation_count;
   bool require_async;
 };

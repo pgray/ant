@@ -8,6 +8,7 @@
 #include "esm/builtin_bundle.h"
 #include "loader_cache.h"
 #include "loader_internal.h"
+#include "package_map.h"
 #include "tsconfig.h"
 #include "registry.h"
 
@@ -32,6 +33,7 @@
 #include "watch.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stddefer.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +60,6 @@ typedef enum {
   ESM_PACKAGE_TYPE_COMMONJS,
 } esm_package_type_t;
 
-static char *esm_resolve_node_module(ant_t *js, const char *specifier, const char *base_path);
 static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t require_module);
 static bool esm_is_path_sep(char ch) {
   return ch == '/' || ch == '\\';
@@ -890,43 +891,6 @@ static char *esm_find_node_module_dir(ant_t *js, const char *start_dir, const ch
   return NULL;
 }
 
-static bool esm_matches_pattern_key(const char *key, const char *request, const char **capture, size_t *capture_len) {
-  const char *star = strchr(key, '*');
-  if (!star) return false;
-
-  size_t key_len = strlen(key);
-  size_t req_len = strlen(request);
-  size_t prefix_len = (size_t)(star - key);
-  size_t suffix_len = key_len - prefix_len - 1;
-  
-  if (req_len < prefix_len + suffix_len) return false;
-  if (strncmp(request, key, prefix_len) != 0) return false;
-  if (suffix_len > 0 && strcmp(request + req_len - suffix_len, star + 1) != 0) return false;
-
-  *capture = request + prefix_len;
-  *capture_len = req_len - prefix_len - suffix_len;
-  
-  return true;
-}
-
-static char *esm_replace_star(const char *pattern, const char *capture, size_t capture_len) {
-  const char *star = strchr(pattern, '*');
-  if (!star) return strdup(pattern);
-
-  size_t prefix_len = (size_t)(star - pattern);
-  size_t suffix_len = strlen(star + 1);
-  size_t out_len = prefix_len + capture_len + suffix_len;
-  char *out = (char *)malloc(out_len + 1);
-  if (!out) return NULL;
-
-  memcpy(out, pattern, prefix_len);
-  memcpy(out + prefix_len, capture, capture_len);
-  memcpy(out + prefix_len + capture_len, star + 1, suffix_len);
-  out[out_len] = '\0';
-  
-  return out;
-}
-
 const char *esm_platform_condition(ant_t *js) {
   return js && (js->runtime.flags & ANT_RUNTIME_WEB_COMPAT) ? "browser" : "node";
 }
@@ -945,116 +909,134 @@ static bool esm_condition_active(ant_t *js, const char *key, bool prefer_require
   return strcmp(key, prefer_require ? "require" : "import") == 0 || strcmp(key, esm_platform_condition(js)) == 0;
 }
 
-static char *esm_resolve_exports_target(
-  ant_t *js,
-  yyjson_val *target,
-  const char *package_dir,
-  const char *capture,
-  size_t capture_len,
-  const char *base_path,
-  bool allow_bare_specifiers,
-  bool prefer_require
-) {
-  if (!target) return NULL;
+static void esm_resolve_failure_clear(ant_t *js) {
+  ant_esm_state_t *st = js->modules.state;
+  if (!st || !st->resolve_failure.code) return;
+  free(st->resolve_failure.message);
+  st->resolve_failure = (esm_resolve_failure_t){0};
+}
 
-  if (yyjson_is_str(target)) {
-    const char *target_str = yyjson_get_str(target);
-    if (!target_str || !target_str[0]) return NULL;
+__attribute__((format(printf, 3, 4)))
+static void esm_resolve_fail(ant_t *js, const char *code, const char *format, ...) {
+  ant_esm_state_t *st = esm_state(js);
+  if (!st) return;
 
-    if (target_str[0] == '.' && target_str[1] == '/') {
-      char *mapped = esm_replace_star(target_str + 2, capture, capture_len);
-      if (!mapped) return NULL;
+  va_list args, sizing;
+  va_start(args, format);
+  va_copy(sizing, args);
+  int len = vsnprintf(NULL, 0, format, sizing);
+  va_end(sizing);
 
-      char *resolved = esm_try_resolve_with_exts(js, package_dir, mapped, esm_has_extension(mapped));
-      if (!resolved) resolved = esm_try_resolve_index_with_exts(js, package_dir, mapped);
-      free(mapped);
-      return resolved;
-    }
+  char *message = len < 0 ? NULL : malloc((size_t)len + 1);
+  if (message) vsnprintf(message, (size_t)len + 1, format, args);
+  va_end(args);
 
-    if (!allow_bare_specifiers) return NULL;
-    if (target_str[0] == '#') return NULL;
-    return esm_resolve_node_module(js, target_str, base_path);
+  esm_resolve_failure_clear(js);
+  if (message) st->resolve_failure = (esm_resolve_failure_t){ .code = code, .message = message };
+}
+
+typedef struct {
+  const char *package_dir;
+  const char *request;
+  const char *base_path;
+  bool imports;
+  bool prefer_require;
+} esm_package_request_t;
+
+static void esm_package_fail(ant_t *js, const esm_package_request_t *request, const esm_package_match_t *match) {
+  const char *field = request->imports ? "imports" : "exports";
+  bool named = request->base_path && (request->imports || !request->prefer_require);
+  const char *from = named ? " imported from " : "";
+  const char *base = named ? request->base_path : "";
+
+  if (match->kind == ESM_PACKAGE_UNMATCHED || match->kind == ESM_PACKAGE_BLOCKED) {
+    if (request->imports) esm_resolve_fail(
+      js, "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+      "Package import specifier \"%s\" is not defined%s%s%s%s%s", request->request,
+      request->package_dir ? " in package " : "", request->package_dir ? request->package_dir : "",
+      request->package_dir ? "/package.json" : "", from, base
+    );
+    else if (strcmp(request->request, ".") == 0) esm_resolve_fail(
+      js, "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      "No \"exports\" main defined in %s/package.json%s%s", request->package_dir, from, base
+    );
+    else esm_resolve_fail(
+      js, "ERR_PACKAGE_PATH_NOT_EXPORTED",
+      "Package subpath '%s' is not defined by \"exports\" in %s/package.json%s%s",
+      request->request, request->package_dir, from, base
+    );
+    return;
   }
 
-  if (yyjson_is_arr(target)) {
-    size_t idx, max;
-    yyjson_val *item;
-    yyjson_arr_foreach(target, idx, max, item) {
-      char *resolved = esm_resolve_exports_target(
-        js, item, package_dir, capture,
-        capture_len, base_path, allow_bare_specifiers, prefer_require
-      );
-      if (resolved) return resolved;
-    }
-    return NULL;
+  if (match->kind == ESM_PACKAGE_INVALID_SPECIFIER) {
+    esm_resolve_fail(
+      js, "ERR_INVALID_MODULE_SPECIFIER",
+      "Invalid module \"%s\" request is not a valid match in pattern \"%s\" for the \"%s\" resolution of %s/package.json%s%s",
+      request->request, match->key, field, request->package_dir, from, base
+    );
+    return;
   }
 
-  if (yyjson_is_obj(target)) {
-    size_t idx, max;
-    yyjson_val *key, *value;
-    yyjson_obj_foreach(target, idx, max, key, value) {
-      if (!esm_condition_active(js, yyjson_get_str(key), prefer_require)) continue;
-      char *resolved = esm_resolve_exports_target(
-        js, value, package_dir, capture,
-        capture_len, base_path, allow_bare_specifiers, prefer_require
-      );
-      if (resolved) return resolved;
-    }
+  if (match->kind == ESM_PACKAGE_INVALID_CONFIG) {
+    esm_resolve_fail(
+      js, "ERR_INVALID_PACKAGE_CONFIG",
+      "Invalid package config %s/package.json%s%s. \"%s\" %s", request->package_dir, from, base, field,
+      match->key ? "cannot contain numeric property keys."
+        : "cannot contain some keys starting with '.' and some not. The exports object must either be an object of package subpath keys or an object of main entry condition name keys only."
+    );
+    return;
   }
 
+  char *target = yyjson_val_write(match->target, 0, NULL);
+  const char *text = yyjson_is_str(match->target) ? yyjson_get_str(match->target) : NULL;
+  const char *hint = !request->imports && text && text[0] && strncmp(text, "./", 2) != 0 ? "; targets must start with \"./\"" : "";
+  bool main = !request->imports && strcmp(match->key, ".") == 0;
+
+  if (main) esm_resolve_fail(
+    js, "ERR_INVALID_PACKAGE_TARGET",
+    "Invalid \"exports\" main target %s defined in the package config %s/package.json%s%s%s",
+    target ? target : "", request->package_dir, from, base, hint
+  );
+  else esm_resolve_fail(
+    js, "ERR_INVALID_PACKAGE_TARGET",
+    "Invalid \"%s\" target %s defined for '%s' in the package config %s/package.json%s%s%s",
+    field, target ? target : "", match->key, request->package_dir, from, base, hint
+  );
+  free(target);
+}
+
+static char *esm_resolve_package_file(ant_t *js, const esm_package_request_t *request, const char *file) {
+  char *resolved = esm_try_resolve_with_exts(js, request->package_dir, file, esm_has_extension(file));
+  if (!resolved) resolved = esm_try_resolve_index_with_exts(js, request->package_dir, file);
+  if (resolved) return resolved;
+
+  if (request->prefer_require) esm_resolve_fail(js, "MODULE_NOT_FOUND", "Cannot find module '%s/%s'", request->package_dir, file);
+  else esm_resolve_fail(
+    js, "ERR_MODULE_NOT_FOUND", "Cannot find module '%s/%s' imported from %s",
+    request->package_dir, file, request->base_path ? request->base_path : ""
+  );
   return NULL;
 }
 
-static char *esm_resolve_package_map(
-  ant_t *js,
-  yyjson_val *map_obj,
-  const char *request_key,
-  const char *package_dir,
-  const char *base_path,
-  bool allow_bare_specifiers,
-  bool prefer_require
-) {
-  if (!map_obj || !yyjson_is_obj(map_obj)) return NULL;
+static char *esm_resolve_package_bare(ant_t *js, const esm_package_request_t *request, char *specifier) {
+  if (esm_find_builtin(js, specifier, strlen(specifier)).kind != ANT_BUILTIN_NAME_NONE) return specifier;
+  char base[PATH_MAX];
+  snprintf(base, sizeof(base), "%s/package.json", request->package_dir);
+  char *resolved = esm_resolve_node_module_cond(js, specifier, base, request->prefer_require);
+  free(specifier);
+  return resolved;
+}
 
-  yyjson_val *exact = yyjson_obj_get(map_obj, request_key);
-  if (exact) return esm_resolve_exports_target(
-    js, exact, package_dir, "", 0,
-    base_path, allow_bare_specifiers, prefer_require
-  );
-
-  const char *best_capture = NULL;
-  size_t best_capture_len = 0;
-  
-  yyjson_val *best_target = NULL;
-  size_t best_prefix_len = 0;
-
-  size_t idx, max;
-  yyjson_val *k, *v;
-  
-  yyjson_obj_foreach(map_obj, idx, max, k, v) {
-    if (!yyjson_is_str(k)) continue;
-    const char *key = yyjson_get_str(k);
-    if (!key) continue;
-
-    const char *capture = NULL;
-    size_t capture_len = 0;
-    if (!esm_matches_pattern_key(key, request_key, &capture, &capture_len)) continue;
-
-    const char *star = strchr(key, '*');
-    size_t prefix_len = (size_t)(star - key);
-    if (best_target && prefix_len < best_prefix_len) continue;
-
-    best_target = v;
-    best_capture = capture;
-    best_capture_len = capture_len;
-    best_prefix_len = prefix_len;
+static char *esm_resolve_package_match(ant_t *js, const esm_package_request_t *request, esm_package_match_t match) {
+  if (match.kind == ESM_PACKAGE_BARE) return match.value ? esm_resolve_package_bare(js, request, match.value) : NULL;
+  if (match.kind != ESM_PACKAGE_FILE) {
+    esm_package_fail(js, request, &match);
+    return NULL;
   }
 
-  if (!best_target) return NULL;
-  return esm_resolve_exports_target(
-    js, best_target, package_dir, best_capture,
-    best_capture_len, base_path, allow_bare_specifiers, prefer_require
-  );
+  char *resolved = match.value ? esm_resolve_package_file(js, request, match.value) : NULL;
+  free(match.value);
+  return resolved;
 }
 
 static char *esm_resolve_package_main_entry(ant_t *js, yyjson_val *root, const char *package_dir) {
@@ -1083,23 +1065,16 @@ static char *esm_resolve_package_entrypoint(ant_t *js, const char *package_dir, 
 
   char *resolved = NULL;
 
-  if (exports) {
+  if (exports && !yyjson_is_null(exports)) {
     char subpath_key[PATH_MAX];
-    if (subpath && subpath[0]) snprintf(subpath_key, sizeof(subpath_key), "./%s", subpath);
-    else snprintf(subpath_key, sizeof(subpath_key), ".");
+    snprintf(subpath_key, sizeof(subpath_key), subpath && subpath[0] ? "./%s" : ".", subpath);
 
-    if (yyjson_is_obj(exports)) {
-      bool has_subpath_keys = false;
-      size_t idx, max;
-      yyjson_val *k, *v;
-      yyjson_obj_foreach(exports, idx, max, k, v) {
-        if (!yyjson_is_str(k)) continue;
-        const char *key = yyjson_get_str(k);
-        if (key && key[0] == '.') { has_subpath_keys = true; break; }
-      }
-      if (has_subpath_keys) resolved = esm_resolve_package_map(js, exports, subpath_key, package_dir, base_path, false, prefer_require);
-      else if (!subpath || !subpath[0]) resolved = esm_resolve_exports_target(js, exports, package_dir, "", 0, base_path, false, prefer_require);
-    } else if (!subpath || !subpath[0]) resolved = esm_resolve_exports_target(js, exports, package_dir, "", 0, base_path, false, prefer_require);
+    esm_package_query_t query = { .js = js, .condition = esm_condition_active, .prefer_require = prefer_require };
+    esm_package_request_t request = {
+      .package_dir = package_dir, .request = subpath_key,
+      .base_path = base_path, .prefer_require = prefer_require,
+    };
+    resolved = esm_resolve_package_match(js, &request, esm_package_exports_match(&query, exports, subpath_key));
   } else if (!subpath || !subpath[0]) {
     resolved = esm_resolve_package_main_entry(js, root, package_dir);
     if (!resolved) resolved = esm_try_resolve_index_with_exts(js, package_dir, ".");
@@ -1260,21 +1235,32 @@ static char *esm_browser_remap_file(ant_t *js, char *resolved, bool prefer_requi
 }
 
 static char *esm_resolve_package_imports(ant_t *js, const char *specifier, const char *base_path, bool prefer_require) {
+  size_t len = strlen(specifier);
+  if (len == 1 || specifier[len - 1] == '/') {
+    esm_resolve_fail(
+      js, "ERR_INVALID_MODULE_SPECIFIER",
+      "Invalid module \"%s\" is not a valid internal imports specifier name imported from %s", specifier, base_path
+    );
+    return NULL;
+  }
+
   char *start_dir = esm_get_base_dir(js, base_path);
   if (!start_dir) return NULL;
 
   char scope_dir[PATH_MAX];
   bool doc_owned = false;
-  yyjson_doc *doc = esm_find_nearest_package_json(js, start_dir, scope_dir, sizeof(scope_dir), false, &doc_owned);
+  yyjson_doc *doc = esm_find_nearest_package_json(js, start_dir, scope_dir, sizeof(scope_dir), true, &doc_owned);
   free(start_dir);
-  if (!doc) return NULL;
 
-  yyjson_val *root = yyjson_doc_get_root(doc);
-  yyjson_val *imports = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "imports") : NULL;
+  yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+  esm_package_query_t query = { .js = js, .condition = esm_condition_active, .prefer_require = prefer_require, .imports = true };
+  esm_package_request_t request = {
+    .package_dir = doc ? scope_dir : NULL, .request = specifier,
+    .base_path = base_path, .imports = true, .prefer_require = prefer_require,
+  };
 
-  char *resolved = (imports && yyjson_is_obj(imports))
-    ? esm_resolve_package_map(js, imports, specifier, scope_dir, base_path, true, prefer_require)
-    : NULL;
+  esm_package_match_t match = esm_package_imports_match(&query, yyjson_obj_get(root, "imports"), specifier);
+  char *resolved = esm_resolve_package_match(js, &request, match);
 
   if (doc_owned) yyjson_doc_free(doc);
   return resolved;
@@ -1300,8 +1286,8 @@ static char *esm_resolve_package_self_reference(
   yyjson_val *name = (root && yyjson_is_obj(root)) ? yyjson_obj_get(root, "name") : NULL;
   const char *name_str = (name && yyjson_is_str(name)) ? yyjson_get_str(name) : NULL;
 
-  bool is_self = name_str && strcmp(name_str, package_name) == 0
-    && root && yyjson_obj_get(root, "exports");
+  yyjson_val *exports = yyjson_obj_get(root, "exports");
+  bool is_self = name_str && strcmp(name_str, package_name) == 0 && exports && !yyjson_is_null(exports);
 
   if (doc_owned) yyjson_doc_free(doc);
   if (!is_self) return NULL;
@@ -1333,10 +1319,6 @@ char *esm_resolve_node_module_cond(ant_t *js, const char *specifier, const char 
 
   free(start_dir);
   return resolved;
-}
-
-static char *esm_resolve_node_module(ant_t *js, const char *specifier, const char *base_path) {
-  return esm_resolve_node_module_cond(js, specifier, base_path, false);
 }
 
 static char *esm_resolve_relative_path(ant_t *js, const char *specifier, const char *base_path) {
@@ -1427,6 +1409,8 @@ static char *esm_resolve_path_cond_uncached(ant_t *js, const char *specifier, co
 
 static char *esm_resolve_path_cond(ant_t *js, const char *specifier, const char *base_path, bool prefer_require) {
   ant_esm_state_t *st = js ? js->modules.state : NULL;
+  if (js) esm_resolve_failure_clear(js);
+
   if (st && st->active_conditions)
     return esm_resolve_path_cond_uncached(js, specifier, base_path, prefer_require);
 
@@ -2251,7 +2235,7 @@ static void esm_locate_file(ant_t *js, esm_target_t *target, const char *base_pa
     (flags & ESM_LOCATE_REQUIRE) ? esm_resolve_path_require : esm_resolve_path
   );
 
-  if (!esm_is_browser_empty(path)) {
+  if (!path || esm_path_is_absolute(path) || esm_find_builtin(js, path, strlen(path)).kind == ANT_BUILTIN_NAME_NONE) {
     target->path = path;
     target->kind = path ? ESM_TARGET_MODULE : ESM_TARGET_MISSING;
     return;
@@ -2905,10 +2889,14 @@ static ant_value_t esm_import_cstr_attrs(
   return ns;
 }
 
-static ant_value_t esm_coded_error(ant_t *js, const char *code, const char *message) {
+static ant_value_t esm_typed_coded_error(ant_t *js, js_err_type_t type, const char *code, const char *message) {
   ant_value_t props = Ant_Object_CreateBare(js);
   js_set(js, props, "code", js_mkstr(js, code, strlen(code)));
-  return js_mkerr_props(js, JS_ERR_GENERIC, props, "%s", message);
+  return js_mkerr_props(js, type, props, "%s", message);
+}
+
+static ant_value_t esm_coded_error(ant_t *js, const char *code, const char *message) {
+  return esm_typed_coded_error(js, JS_ERR_GENERIC, code, message);
 }
 
 static ant_value_t esm_unknown_builtin_error(ant_t *js, const char *specifier) {
@@ -2925,7 +2913,21 @@ static inline bool esm_specifier_is_node_scheme(const char *specifier) {
   return strncmp(specifier, "node:", 5) == 0;
 }
 
+ant_value_t esm_resolve_failure_error(ant_t *js) {
+  ant_esm_state_t *st = js->modules.state;
+  if (!st || !st->resolve_failure.code) return Ant_Value_Undefined;
+
+  const char *code = st->resolve_failure.code;
+  bool is_type = strcmp(code, "ERR_PACKAGE_IMPORT_NOT_DEFINED") == 0 || strcmp(code, "ERR_INVALID_MODULE_SPECIFIER") == 0;
+  ant_value_t err = esm_typed_coded_error(js, is_type ? JS_ERR_TYPE : JS_ERR_GENERIC, code, st->resolve_failure.message);
+
+  esm_resolve_failure_clear(js);
+  return err;
+}
+
 static ant_value_t esm_module_not_found_error(ant_t *js, const char *specifier) {
+  ant_value_t failure = esm_resolve_failure_error(js);
+  if (is_err(failure)) return failure;
   if (esm_specifier_is_node_scheme(specifier)) return esm_unknown_builtin_error(js, specifier);
   size_t size = strlen(specifier) + 32;
   char *message = malloc(size);
@@ -2968,6 +2970,8 @@ static char *esm_missing_target_path(const char *specifier, const char *base_pat
 }
 
 static ant_value_t esm_import_not_found_error(ant_t *js, const char *specifier, const char *base_path) {
+  ant_value_t failure = esm_resolve_failure_error(js);
+  if (is_err(failure)) return failure;
   if (esm_specifier_is_node_scheme(specifier)) return esm_unknown_builtin_error(js, specifier);
   if (!base_path) base_path = "";
   

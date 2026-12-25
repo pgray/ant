@@ -254,7 +254,8 @@ static ant_value_t esm_run_resolve_chain(ant_t *js, const esm_chain_t *chain, in
     esm_free_condition_override(cond_override, cond_count);
 
     if (resolved) {
-      char *url = esm_path_to_file_url(resolved);
+      bool builtin = esm_find_builtin(js, resolved, strlen(resolved)).kind != ANT_BUILTIN_NAME_NONE;
+      char *url = builtin ? strdup(resolved) : esm_path_to_file_url(resolved);
       free(resolved);
       free(spec_copy);
       if (!url) {
@@ -279,6 +280,13 @@ static ant_value_t esm_run_resolve_chain(ant_t *js, const esm_chain_t *chain, in
       free(url);
       free(url_suffix);
       return out;
+    }
+
+    ant_value_t failure = esm_resolve_failure_error(js);
+    if (is_err(failure)) {
+      free(spec_copy);
+      free(url_suffix);
+      return failure;
     }
   }
 
