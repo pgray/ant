@@ -787,6 +787,7 @@ export function targets() {
     'test_regexp_unicode_indices.cjs',
     'test_reflect_is_extensible_proxy.cjs',
     'test_repl_global_descriptors.cjs',
+    'test_repl_interrupt_at_prompt.cjs',
     'test_require_builtin_cache.cjs',
     'test_reserved_enum.cjs',
     'test_resizable_arraybuffer.cjs',

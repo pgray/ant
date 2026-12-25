@@ -716,6 +716,8 @@ void ant_repl_run(ant_t *js, const char *startup_code) {
       ant_highlight_stateful(multiline_buf, multiline_len, scratch, sizeof(scratch), &prefix_state);
     }
 
+    // An interrupt from here on answers this prompt, so drop older ones before it shows.
+    ant_readline_clear_interrupt();
     fputs(prompt, stdout);
     fflush(stdout);
 
