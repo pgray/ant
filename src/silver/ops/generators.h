@@ -121,6 +121,7 @@ static inline ant_value_t sv_yield_star_call_return(
   sv_vm_t *vm, ant_t *js, ant_value_t iterator,
   ant_value_t arg, ant_value_t *out_value, bool *out_done, bool *raw
 ) {
+  bool want_raw = raw && *raw;
   if (raw) *raw = false;
   ant_value_t method = js_getprop_fallback(js, iterator, "return");
   if (is_err(method)) return method;
@@ -141,13 +142,18 @@ static inline ant_value_t sv_yield_star_call_return(
   ant_value_t result = sv_vm_call(vm, js, method, iterator, call_args, 1, NULL, Ant_Value_Undefined);
   if (is_err(result)) return result;
 
+  if (raw) *raw = want_raw;
   return sv_yield_star_unpack_result(js, result, out_value, out_done, raw);
 }
 
 static inline ant_value_t sv_yield_star_close_iterator(sv_vm_t *vm, ant_t *js, ant_value_t iterator) {
-  ant_value_t close_value = Ant_Value_Undefined;
-  bool close_done = true;
-  return sv_yield_star_call_return(vm, js, iterator, Ant_Value_Undefined, &close_value, &close_done, NULL);
+  ant_value_t method = js_getprop_fallback(js, iterator, "return");
+  if (is_err(method) || is_undefined(method) || is_null(method)) return method;
+  if (!is_callable(method)) return js_mkerr_typed(js, JS_ERR_TYPE, "iterator.return is not a function");
+
+  ant_value_t result = sv_vm_call(vm, js, method, iterator, NULL, 0, NULL, Ant_Value_Undefined);
+  if (is_err(result) || sv_iter_result_is_object(result)) return result;
+  return js_mkerr_typed(js, JS_ERR_TYPE, "Iterator result is not an object");
 }
 
 static inline ant_value_t sv_yield_star_next(
@@ -155,8 +161,6 @@ static inline ant_value_t sv_yield_star_next(
   ant_value_t sent, ant_value_t *out_value, bool *out_done, bool *raw
 ) {
   int tag = (int)Ant_Value_AsNumberUnchecked(lp[base + SV_YS_TAG]);
-  bool first = js_truthy(js, lp[base + SV_YS_STATE]);
-  lp[base + SV_YS_STATE] = Ant_Value_False;
 
   if (tag == SV_ITER_GENERIC) {
     ant_value_t iterator = lp[base + SV_YS_ITER];
@@ -172,7 +176,7 @@ static inline ant_value_t sv_yield_star_next(
       
     ant_value_t call_args[1] = { sent };
     ant_value_t result = sv_vm_call(
-      vm, js, next_method, iterator, first ? NULL : call_args, first ? 0 : 1,
+      vm, js, next_method, iterator, call_args, 1,
       NULL, Ant_Value_Undefined
     );
     
@@ -305,7 +309,7 @@ static inline ant_value_t sv_yield_star_init(sv_vm_t *vm, ant_t *js, ant_value_t
   
   sv_yield_star_store_state(vm, lp, base);
   vm->sp -= 3;
-  lp[base + SV_YS_STATE] = Ant_Value_True;
+  lp[base + SV_YS_STATE] = Ant_Value_False;
   vm->stack[vm->sp++] = Ant_Value_Undefined;
   
   return status;

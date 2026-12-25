@@ -28,18 +28,20 @@ static inline ant_value_t sv_define_function_length(ant_t *js, ant_value_t func_
 
 static inline ant_value_t sv_setup_function_prototype_with_parent(
   ant_t *js, ant_value_t func_obj,
-  ant_value_t func_val, ant_value_t parent_proto
+  ant_value_t ctor, ant_value_t parent_proto
 ) {
   ant_value_t proto_obj = mkobj(js, 0);
   if (is_err(proto_obj)) return proto_obj;
 
-  ant_value_t set_ctor = sv_mkprop_interned_exact_key(
-    js, proto_obj,
-    js->intern.constructor, "constructor", 11,
-    func_val, ANT_PROP_ATTR_WRITABLE | ANT_PROP_ATTR_CONFIGURABLE
-  );
-  
-  if (is_err(set_ctor)) return set_ctor;
+  if (vtype(ctor) != kTypeUndefined) {
+    ant_value_t set_ctor = sv_mkprop_interned_exact_key(
+      js, proto_obj,
+      js->intern.constructor, "constructor", 11,
+      ctor, ANT_PROP_ATTR_WRITABLE | ANT_PROP_ATTR_CONFIGURABLE
+    );
+    if (is_err(set_ctor)) return set_ctor;
+  }
+
   if (is_object_type(parent_proto)) js_set_proto_init(proto_obj, parent_proto);
 
   ant_value_t set_proto = sv_mkprop_interned_exact_key(
@@ -93,12 +95,12 @@ static inline void sv_init_closure_function_object(
 
   if (is_object_type(module_ctx)) js_set_slot_wb(js, func_obj, SLOT_MODULE_CTX, module_ctx);
 
-  if (!child->is_arrow && !child->is_method && (!child->is_async || child->is_generator)) {
-    ant_value_t parent_proto = child->is_async
-      ? js->sym.async_generator_proto
-      : (child->is_generator ? js->sym.generator_proto : js->sym.object_proto);
-    (void)sv_setup_function_prototype_with_parent(js, func_obj, func_val, parent_proto);
-  }
+  if (child->is_generator) (void)sv_setup_function_prototype_with_parent(
+    js, func_obj, Ant_Value_Undefined,
+    child->is_async ? js->sym.async_generator_proto : js->sym.generator_proto
+  );
+  else if (!child->is_arrow && !child->is_method && !child->is_async)
+    (void)sv_setup_function_prototype_with_parent(js, func_obj, func_val, js->sym.object_proto);
 
   if (child->is_async && child->is_generator) {
     js_set_slot(func_obj, SLOT_ASYNC, Ant_Value_True);

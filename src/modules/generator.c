@@ -73,19 +73,9 @@ static generator_data_t *generator_data(ant_value_t gen) {
   return (generator_data_t *)js_get_native(gen, GENERATOR_NATIVE_TAG);
 }
 
-static generator_state_t generator_state(ant_value_t gen) {
-  generator_data_t *data = generator_data(gen);
-  return data ? data->state : GEN_COMPLETED;
-}
-
 static void generator_set_state(ant_value_t gen, generator_state_t state) {
   generator_data_t *data = generator_data(gen);
   if (data) data->state = state;
-}
-
-static bool generator_is_async(ant_value_t gen) {
-  generator_data_t *data = generator_data(gen);
-  return data && data->is_async;
 }
 
 static ant_value_t generator_async_wrap_result(ant_t *js, ant_value_t result) {
@@ -617,58 +607,66 @@ static ant_value_t generator_resume_kind_raw(
   return result;
 }
 
+static generator_data_t *generator_receiver(ant_value_t gen, bool is_async) {
+  generator_data_t *data = vtype(gen) == kTypeGenerator ? generator_data(gen) : NULL;
+  return data && data->is_async == is_async ? data : NULL;
+}
+
+static ant_value_t generator_resume_method(
+  ant_t *js, ant_value_t gen, ant_value_t *args, int nargs, sv_resume_kind_t kind, const char *name
+) {
+  generator_data_t *data = generator_receiver(gen, false);
+  if (!data) return js_mkerr_typed(js, JS_ERR_TYPE, "Generator.prototype.%s called on incompatible receiver", name);
+  if (data->state == GEN_EXECUTING) return js_mkerr_typed(js, JS_ERR_TYPE, "Generator is already running");
+  return generator_resume_kind_raw(js, gen, nargs > 0 ? args[0] : Ant_Value_Undefined, kind, NULL, data);
+}
+
+static ant_value_t async_generator_resume_method(
+  ant_t *js, ant_value_t gen, ant_value_t *args, int nargs, sv_resume_kind_t kind, const char *name
+) {
+  generator_data_t *data = generator_receiver(gen, true);
+  if (!data) return generator_async_wrap_result(js, js_mkerr_typed(
+    js, JS_ERR_TYPE, "AsyncGenerator.prototype.%s called on incompatible receiver", name
+  ));
+
+  ant_value_t result = generator_resume_kind_raw(js, gen, nargs > 0 ? args[0] : Ant_Value_Undefined, kind, NULL, data);
+  return vtype(result) == kTypePromise ? result : generator_async_wrap_result(js, result);
+}
+
 static ant_value_t generator_next(ant_params_t) {
-  if (vtype(call_this) != kTypeGenerator)
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Generator.prototype.next called on incompatible receiver");
-
-  generator_data_t *data = generator_data(call_this);
-  bool is_async = data && data->is_async;
-  if (data && data->state == GEN_EXECUTING && !is_async)
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Generator is already running");
-
-  ant_value_t resume_value = nargs > 0 ? args[0] : Ant_Value_Undefined;
-  ant_value_t result = generator_resume_kind_raw(js, call_this, resume_value, SV_RESUME_NEXT, NULL, data);
-  return is_async && vtype(result) != kTypePromise ? generator_async_wrap_result(js, result) : result;
+  return generator_resume_method(js, call_this, args, nargs, SV_RESUME_NEXT, "next");
 }
 
 static ant_value_t generator_return(ant_params_t) {
-  if (vtype(call_this) != kTypeGenerator)
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Generator.prototype.return called on incompatible receiver");
-
-  generator_data_t *data = generator_data(call_this);
-  bool is_async = data && data->is_async;
-  if (data && data->state == GEN_EXECUTING && !is_async)
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Generator is already running");
-
-  ant_value_t value = nargs > 0 ? args[0] : Ant_Value_Undefined;
-  if (is_async && data->state != GEN_EXECUTING && !data->awaiting_return) {
-    ant_value_t promise = generator_await_return(js, call_this, data, value, Ant_Value_Undefined);
-    if (is_err(promise)) promise = generator_async_wrap_result(js, promise);
-    if (data->queue_head && !data->awaiting_return) {
-      GC_ROOT_SCOPE(mark, js);
-      GC_ROOT_PIN(js, promise);
-      generator_process_queue(js, call_this);
-    }
-    return promise;
-  }
-
-  ant_value_t result = generator_resume_kind_raw(js, call_this, value, SV_RESUME_RETURN, NULL, data);
-  return is_async && vtype(result) != kTypePromise ? generator_async_wrap_result(js, result) : result;
+  return generator_resume_method(js, call_this, args, nargs, SV_RESUME_RETURN, "return");
 }
 
 static ant_value_t generator_throw(ant_params_t) {
-  if (vtype(call_this) != kTypeGenerator)
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Generator.prototype.throw called on incompatible receiver");
-    
-  generator_state_t state = generator_state(call_this);
-  if (state == GEN_EXECUTING && !generator_is_async(call_this))
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Generator is already running");
-    
+  return generator_resume_method(js, call_this, args, nargs, SV_RESUME_THROW, "throw");
+}
+
+static ant_value_t async_generator_next(ant_params_t) {
+  return async_generator_resume_method(js, call_this, args, nargs, SV_RESUME_NEXT, "next");
+}
+
+static ant_value_t async_generator_return(ant_params_t) {
+  generator_data_t *data = generator_receiver(call_this, true);
+  if (!data || data->state == GEN_EXECUTING || data->awaiting_return)
+    return async_generator_resume_method(js, call_this, args, nargs, SV_RESUME_RETURN, "return");
+
   ant_value_t value = nargs > 0 ? args[0] : Ant_Value_Undefined;
-  ant_value_t result = generator_resume_kind_raw(js, call_this, value, SV_RESUME_THROW, NULL, generator_data(call_this));
-  
-  if (generator_is_async(call_this) && vtype(result) == kTypePromise) return result;
-  return generator_is_async(call_this) ? generator_async_wrap_result(js, result) : result;
+  ant_value_t promise = generator_await_return(js, call_this, data, value, Ant_Value_Undefined);
+  if (is_err(promise)) promise = generator_async_wrap_result(js, promise);
+  if (data->queue_head && !data->awaiting_return) {
+    GC_ROOT_SCOPE(mark, js);
+    GC_ROOT_PIN(js, promise);
+    generator_process_queue(js, call_this);
+  }
+  return promise;
+}
+
+static ant_value_t async_generator_throw(ant_params_t) {
+  return async_generator_resume_method(js, call_this, args, nargs, SV_RESUME_THROW, "throw");
 }
 
 bool js_generator_can_resume_sync(ant_value_t gen, ant_value_t method, sv_resume_kind_t kind) {
@@ -732,9 +730,9 @@ void init_generator_module(ant_t *js) {
   ant_value_t async_proto = js->sym.async_generator_proto;
   js_set_proto_wb(js, async_proto, js->sym.async_iterator_proto);
   
-  defmethod(js, async_proto, "next", 4, Ant_Function_CreateWithArity(generator_next, 1));
-  defmethod(js, async_proto, "return", 6, Ant_Function_CreateWithArity(generator_return, 1));
-  defmethod(js, async_proto, "throw", 5, Ant_Function_CreateWithArity(generator_throw, 1));
+  defmethod(js, async_proto, "next", 4, Ant_Function_CreateWithArity(async_generator_next, 1));
+  defmethod(js, async_proto, "return", 6, Ant_Function_CreateWithArity(async_generator_return, 1));
+  defmethod(js, async_proto, "throw", 5, Ant_Function_CreateWithArity(async_generator_throw, 1));
   
   mkprop(js, async_proto, js->sym.toStringTag_sym, Ant_String_FromLiteral(js, "AsyncGenerator"), ANT_PROP_ATTR_CONFIGURABLE);
 }
