@@ -147,6 +147,7 @@ export function targets() {
     'test_async_return_await_order.cjs',
     'test_await_then_cache.cjs',
     'test_atomics_typed_arrays.cjs',
+    'test_atomics_wait_async_gc.cjs',
     'test_bigint.js',
     'test_bigint_division.cjs',
     'test_bigint_literal_syntax.cjs',
