@@ -1,4 +1,5 @@
 const assert = require('node:assert');
+const { createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -8,6 +9,7 @@ const releaseManifest = require('../.github/release-manifest.cjs');
 
 const sourceAnt = path.resolve(process.execPath);
 const executable = fs.readFileSync(sourceAnt);
+const sha256 = data => 'sha256:' + createHash('sha256').update(data).digest('hex');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ant-upgrade-mirror-'));
 const home = path.join(root, 'home');
 const cache = path.join(root, 'cache');
@@ -48,6 +50,7 @@ for (const entry of manifest.ant) {
   assert.strictEqual(entry.download_url,
     `https://github.com/theMackabu/ant/releases/download/v999.0.fixture.0/ant-${entry.target}${suffix}`);
   assert.strictEqual(entry.artifact.size_in_bytes, 6);
+  assert.strictEqual(entry.digest, sha256('binary'));
 }
 
 const requests = [];
@@ -129,6 +132,7 @@ async function main() {
   for (const entry of manifest.ant) {
     entry.download_url = `${base}/download/ant`;
     entry.artifact.size_in_bytes = executable.length;
+    entry.digest = sha256(executable);
   }
 
   try {

@@ -9,6 +9,7 @@
 #include <crprintf.h>
 #include <errno.h>
 #include <limits.h>
+#include <openssl/evp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +34,8 @@
 #define ANT_CANARY_CHANNEL "canary"
 #define ANT_VERSION_CHECK_CACHE_FILE "version-check.json"
 #define ANT_VERSION_CHECK_INTERVAL_SECONDS (72u * 60u * 60u)
+#define ANT_DIGEST_PREFIX "sha256:"
+#define ANT_DIGEST_LEN (sizeof(ANT_DIGEST_PREFIX) - 1 + 64)
 
 _Pragma("clang attribute push(__attribute__((minsize)), apply_to = function)")
 
@@ -41,6 +44,7 @@ typedef struct {
   char version[96];
   char download_url[2048];
   char release_notes_url[2048];
+  char digest[ANT_DIGEST_LEN + 1];
   uint64_t build_timestamp;
   uint64_t size;
 } ant_latest_info_t;
@@ -152,6 +156,21 @@ static bool ant_latest_is_current_build(const ant_latest_info_t *latest, bool ca
   return latest->build_timestamp == 0 || latest->build_timestamp == (uint64_t)ANT_BUILD_TIMESTAMP;
 }
 
+// Copies the sha256 digest an entry publishes for its download. False when the
+// entry has a digest that cannot be checked, which must not pass as "no digest".
+static bool ant_copy_digest(yyjson_val *entry, char *out) {
+  yyjson_val *val = yyjson_obj_get(entry, "digest");
+  if (!val || yyjson_is_null(val)) return true;
+
+  const char *digest = yyjson_get_str(val);
+  size_t prefix = sizeof(ANT_DIGEST_PREFIX) - 1;
+  if (!digest || yyjson_get_len(val) != ANT_DIGEST_LEN || strncmp(digest, ANT_DIGEST_PREFIX, prefix) != 0) return false;
+  if (strspn(digest + prefix, "0123456789abcdefABCDEF") != ANT_DIGEST_LEN - prefix) return false;
+
+  memcpy(out, digest, ANT_DIGEST_LEN + 1);
+  return true;
+}
+
 static int ant_manifest_select_latest(const char *json, size_t json_len, ant_latest_info_t *latest, char *err, size_t err_len) {
   if (!latest) return -EINVAL;
   memset(latest, 0, sizeof(*latest));
@@ -190,12 +209,13 @@ static int ant_manifest_select_latest(const char *json, size_t json_len, ant_lat
       yyjson_val *artifact = yyjson_obj_get(item, "artifact");
       latest->size = ant_manifest_uint(artifact, "size_in_bytes");
       
-      rc = 0;
+      rc = ant_copy_digest(item, latest->digest) ? 0 : -EINVAL;
       break;
     }
   }
 
-  if (rc != 0) snprintf(err, err_len, "manifest is missing Ant target %s", target);
+  if (rc == -EINVAL) snprintf(err, err_len, "manifest has an unsupported digest for Ant target %s", target);
+  else if (rc != 0) snprintf(err, err_len, "manifest is missing Ant target %s", target);
   yyjson_doc_free(doc);
   return rc;
 }
@@ -239,6 +259,72 @@ static int ant_fetch_latest(
   size_t len = strlen(err);
   snprintf(err + len, err_len - len, " (GitHub fallback: %s)", mirror_err);
   return rc;
+}
+
+// GitHub publishes a digest for every release asset. Leaves latest->digest empty
+// when the release, the asset or its digest does not exist.
+static int ant_fetch_release_digest(ant_latest_info_t *latest, char *err, size_t err_len) {
+  const char *base = ant_release_api_url();
+  char url[2048];
+  if (!base) return 0;
+
+  int written = snprintf(url, sizeof(url), "%s/tags/v%s", base, latest->version);
+  if (written < 0 || (size_t)written >= sizeof(url)) return 0;
+
+  char *body = NULL;
+  size_t body_len = 0;
+  char ignored[512];
+  if (ant_download_get(url, NULL, NULL, NULL, &body, &body_len, ignored, sizeof(ignored)) != 0) return 0;
+
+  yyjson_doc *doc = yyjson_read(body ? body : "", body_len, 0);
+  yyjson_val *assets = yyjson_obj_get(yyjson_doc_get_root(doc), "assets");
+  size_t target_len = strlen(latest->target);
+  bool ok = true;
+
+  size_t idx, max;
+  yyjson_val *asset;
+  yyjson_arr_foreach(assets, idx, max, asset) {
+    const char *name = ant_manifest_string(asset, "name");
+    if (!name || strncmp(name, "ant-", 4) != 0 || strncmp(name + 4, latest->target, target_len) != 0) continue;
+
+    const char *suffix = name + 4 + target_len;
+    if (suffix[0] && strcmp(suffix, ".exe") != 0) continue;
+    ok = ant_copy_digest(asset, latest->digest);
+    break;
+  }
+
+  yyjson_doc_free(doc);
+  free(body);
+  if (!ok) snprintf(err, err_len, "release %s has an unsupported digest for %s", latest->version, latest->target);
+  return ok ? 0 : -EINVAL;
+}
+
+static int ant_verify_digest(const char *path, const char *expected, char *err, size_t err_len) {
+  FILE *file = fopen(path, "rb");
+  EVP_MD_CTX *md = EVP_MD_CTX_new();
+  bool ok = file && md && EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1;
+
+  unsigned char chunk[65536];
+  for (size_t got; ok && (got = fread(chunk, 1, sizeof(chunk), file)) > 0;) ok = EVP_DigestUpdate(md, chunk, got) == 1;
+
+  unsigned char hash[EVP_MAX_MD_SIZE];
+  unsigned int hash_len = 0;
+  ok = ok && !ferror(file) && EVP_DigestFinal_ex(md, hash, &hash_len) == 1;
+  EVP_MD_CTX_free(md);
+  if (file) fclose(file);
+
+  if (!ok) {
+    snprintf(err, err_len, "failed to compute the checksum of the download");
+    return -1;
+  }
+
+  char actual[ANT_DIGEST_LEN + 1] = ANT_DIGEST_PREFIX;
+  for (unsigned int i = 0; i < hash_len; i++)
+    snprintf(actual + sizeof(ANT_DIGEST_PREFIX) - 1 + i * 2, 3, "%02x", hash[i]);
+  if (strcasecmp(actual, expected) == 0) return 0;
+
+  snprintf(err, err_len, "checksum mismatch: expected %s, got %s; nothing was installed", expected, actual);
+  return -1;
 }
 
 static bool ant_version_cache_paths(
@@ -580,6 +666,12 @@ int ant_upgrade(int argc, char **argv) {
     downgrade ? "downgrading" : "upgrading", use_canary ? "canary " : "", latest.version);
   fflush(stdout);
 
+  if (!latest.digest[0] && !use_canary && ant_fetch_release_digest(&latest, err, sizeof(err)) != 0) {
+    fprintf(stderr, "ant upgrade: %s\n", err);
+    return EXIT_FAILURE;
+  }
+  if (!latest.digest[0]) crfprintf(stderr, "<yellow>warning</>: no checksum is published for this build, so it cannot be verified\n");
+
   char install_path[4096];
   rc = ant_install_path(install_path, sizeof(install_path));
   if (rc != 0) {
@@ -609,6 +701,12 @@ int ant_upgrade(int argc, char **argv) {
     if (close_rc != 0 && rc == 0) snprintf(err, sizeof(err), "failed to close %s: %s", tmp_path, strerror(errno));
     remove(tmp_path);
     fprintf(stderr, "ant upgrade: %s\n", err[0] ? err : "download failed");
+    return EXIT_FAILURE;
+  }
+
+  if (latest.digest[0] && ant_verify_digest(tmp_path, latest.digest, err, sizeof(err)) != 0) {
+    remove(tmp_path);
+    fprintf(stderr, "ant upgrade: %s\n", err);
     return EXIT_FAILURE;
   }
 

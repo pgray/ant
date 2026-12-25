@@ -897,6 +897,7 @@ export function targets() {
     'test_typeof_closure_assignment.mjs',
     'test_uncaught_callback_exceptions.cjs',
     'test_unhandled_rejection_exit.cjs',
+    'test_upgrade_digest.cjs',
     'test_upgrade_replace.cjs',
     'test_upvalue_close_order.cjs',
     'test_url_error_boundaries.cjs',

@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -22,10 +23,12 @@ function releaseManifest(dir, repository, tag, revision) {
 
     const kind = binary ? 'ant' : image[1];
     const download_url = `${releases}/download/${tag}/${name}`;
-    const size = fs.statSync(path.join(dir, name)).size;
+    const content = fs.readFileSync(path.join(dir, name));
+    const size = content.length;
     if (!size) throw new Error(`Empty release asset: ${name}`);
+    const digest = `sha256:${crypto.createHash('sha256').update(content).digest('hex')}`;
     const entry = {
-      available: true, kind, name, revision, download_url,
+      available: true, kind, name, revision, download_url, digest,
       artifact: { name, size_in_bytes: size, browser_download_url: download_url },
       source: { ...source, repository, tag_name: tag, name: tag },
     };

@@ -24,6 +24,7 @@
 
 #define ANT_MANIFEST_URL "https://manifest.antjs.org/v1/latest"
 #define ANT_RELEASE_MIRROR_URL "https://github.com/theMackabu/ant/releases/latest/download/latest.json"
+#define ANT_RELEASE_API_URL "https://api.github.com/repos/theMackabu/ant/releases"
 #define DOWNLOAD_MAX_REDIRECTS 5
 
 _Pragma("clang attribute push(__attribute__((minsize)), apply_to = function)")
@@ -373,7 +374,8 @@ int ant_download_get(
   }
 
   for (int hops = 0;; hops++) {
-    ant_http_request_options_t options = {.method = "GET", .url = url};
+    ant_http_header_t user_agent = {.name = "User-Agent", .value = "ant/" ANT_VERSION};
+    ant_http_request_options_t options = {.method = "GET", .url = url, .headers = &user_agent};
     ant_http_request_t *req = NULL;
     ctx.url = url;
     
@@ -605,11 +607,19 @@ const char *ant_manifest_url(void) {
   return url && url[0] ? url : ANT_MANIFEST_URL;
 }
 
-const char *ant_release_mirror_url(void) {
-  const char *url = getenv("ANT_RELEASE_MIRROR_URL");
+static const char *ant_release_url(const char *env, const char *fallback) {
+  const char *url = getenv(env);
   if (url) return url[0] ? url : NULL;
   const char *manifest = getenv("ANT_MANIFEST_URL");
-  return manifest && manifest[0] ? NULL : ANT_RELEASE_MIRROR_URL;
+  return manifest && manifest[0] ? NULL : fallback;
+}
+
+const char *ant_release_mirror_url(void) {
+  return ant_release_url("ANT_RELEASE_MIRROR_URL", ANT_RELEASE_MIRROR_URL);
+}
+
+const char *ant_release_api_url(void) {
+  return ant_release_url("ANT_RELEASE_API_URL", ANT_RELEASE_API_URL);
 }
 
 int ant_manifest_channel_url(const char *channel, char *out, size_t out_len) {

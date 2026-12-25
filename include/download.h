@@ -12,6 +12,7 @@
 
 const char *ant_manifest_url(void);
 const char *ant_release_mirror_url(void);
+const char *ant_release_api_url(void);
 const char *ant_manifest_string(yyjson_val *obj, const char *key);
 
 int ant_download_get(
