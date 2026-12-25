@@ -1506,7 +1506,7 @@ ant_value_t proxy_aware_length_slow(ant_t *js, ant_value_t obj, ant_offset_t *ou
   }
   TypedArrayData *ta = obj_type == kTypeArray ? NULL : array_method_typedarray_data(obj, obj_type);
   if (ta) {
-    *out_len = (ant_offset_t)ta->length;
+    *out_len = Ant_Buffer_ViewIsLive(ta) ? (ant_offset_t)ta->length : 0;
     return Ant_Value_Undefined;
   }
   return array_like_length_checked(js, obj, out_len);
@@ -1544,7 +1544,7 @@ ant_value_t array_method_has_index(ant_t *js, ant_value_t arr, ant_offset_t idx)
   uint8_t arr_type = vtype(arr);
   if (arr_type != kTypeArray) {
     TypedArrayData *ta = array_method_typedarray_data(arr, arr_type);
-    if (ta) return Ant_Value_FromBool((size_t)idx < ta->length);
+    if (ta) return Ant_Value_FromBool(Ant_Buffer_ViewIsLive(ta) && (size_t)idx < ta->length);
     return do_in(js, Ant_Value_FromNumber((double)idx), arr);
   }
   
