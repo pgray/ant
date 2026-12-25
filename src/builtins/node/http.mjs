@@ -3,6 +3,7 @@ import tls from 'node:tls';
 
 import httpParser from 'ant:internal/http_parser';
 import httpWriter from 'ant:internal/http_writer';
+import { rawResponse } from 'ant:internal/fetch';
 
 import { Buffer } from 'node:buffer';
 import { Readable } from 'node:stream';
@@ -671,6 +672,8 @@ export class ClientRequest extends OutgoingMessage {
     const init = {
       method: this.method,
       headers: buildRequestHeadersObject(this._headers),
+      redirect: 'manual',
+      [rawResponse]: true,
       signal: this._controller ? this._controller.signal : undefined
     };
 

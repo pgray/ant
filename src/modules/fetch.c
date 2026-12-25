@@ -55,6 +55,7 @@ struct fetch_request_s {
   bool restart_pending;
   bool response_started;
   bool lazy_body;
+  bool raw_response;
   
   uint64_t network_request_id;
   size_t network_encoded_length;
@@ -460,7 +461,8 @@ static bool fetch_append_header(fetch_header_builder_t *builder, const char *nam
   return true;
 }
 
-static ant_http_header_t *fetch_build_http_headers(ant_value_t request_obj, const char **error) {
+static ant_http_header_t *fetch_build_http_headers(const fetch_request_t *req, const char **error) {
+  ant_value_t request_obj = req->request_obj;
   fetch_header_builder_t builder = {0};
   request_data_t *request = request_get_data(request_obj);
   bool sized_body = request && request->has_body && !request->body_is_stream;
@@ -497,7 +499,7 @@ static ant_http_header_t *fetch_build_http_headers(ant_value_t request_obj, cons
     ant_http_headers_free(builder.head);
     return NULL;
   }
-  if (!builder.has_accept_encoding && !fetch_append_header(&builder, "accept-encoding", "br, gzip, deflate")) {
+  if (!builder.has_accept_encoding && !req->raw_response && !fetch_append_header(&builder, "accept-encoding", "br, gzip, deflate")) {
     ant_http_headers_free(builder.head);
     return NULL;
   }
@@ -711,7 +713,7 @@ static void fetch_http_on_response(ant_http_request_t *http_req, const ant_http_
     return;
   }
 
-  ant_content_encoding_t encoding = req->lazy_body
+  ant_content_encoding_t encoding = req->lazy_body && !req->raw_response
     ? Ant_ContentDecoder_EncodingOf(fetch_find_header_value(resp->headers, "content-encoding"))
     : ANT_CONTENT_ENCODING_NONE;
 
@@ -1134,7 +1136,7 @@ void fetch_start_http(fetch_request_t *req) {
   }
 
   const char *header_error = NULL;
-  headers = fetch_build_http_headers(req->request_obj, &header_error);
+  headers = fetch_build_http_headers(req, &header_error);
   if (!headers) {
     free(url);
     fetch_reject(req, fetch_type_error(req->js, header_error ? header_error : "out of memory"));
@@ -1164,7 +1166,8 @@ void fetch_start_http(fetch_request_t *req) {
     ant_inspector_network_set_request_body(req->network_request_id, request->body_data, request->body_size);
 
   req->lazy_body = req->network_request_id == 0;
-  options.raw_body = req->lazy_body;
+  options.raw_body = req->lazy_body || req->raw_response;
+  options.raw_headers = req->raw_response;
 
   rc = ant_http_request_start(
     req->js->loop, &options,
@@ -1241,6 +1244,7 @@ ant_value_t ant_fetch(ant_params_t) {
   req->body_stream = Ant_Value_Undefined;
   req->upload_reader = Ant_Value_Undefined;
   req->upload_read_promise = Ant_Value_Undefined;
+  req->raw_response = is_object_type(init) && js_get_sym(js, init, js->builtins.fetch_raw_response) == Ant_Value_True;
   req->refs = 1;
   Ant_List_Insert(&js->fetch_requests, req);
 
@@ -1261,7 +1265,14 @@ ant_value_t ant_fetch(ant_params_t) {
   return promise;
 }
 
+ant_value_t internal_fetch_library(ant_t *js) {
+  ant_value_t lib = Ant_Object_CreateBare(js);
+  js_set(js, lib, "rawResponse", js->builtins.fetch_raw_response);
+  return lib;
+}
+
 void init_fetch_module(ant_t *js) {
+  js->builtins.fetch_raw_response = js_mksym(js, "rawResponse");
   js_set(js, js->global, "fetch", Ant_Function_CreateEx(ant_fetch, 1, CFUNC_HAS_PROTOTYPE));
 }
 

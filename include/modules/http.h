@@ -30,6 +30,7 @@ typedef struct {
   size_t body_len;
   bool chunked_body;
   bool raw_body;
+  bool raw_headers;
   struct ant_http_pool *pool;
 } ant_http_request_options_t;
 

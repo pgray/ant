@@ -574,6 +574,7 @@ export function targets() {
     'test_new_prototype_cache.cjs',
     'test_math_own_key_order.cjs',
     'test_node_events_once_prototype_spoof.cjs',
+    'test_node_http_client_raw_response.cjs',
     'test_node_http_incoming_message_readable.cjs',
     'test_module_errors.mjs',
     'test_node_http_server_streaming_body.cjs',

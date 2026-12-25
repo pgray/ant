@@ -1,5 +1,6 @@
 #include <uv.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -76,6 +77,7 @@ struct ant_http_request_s {
   bool chunked;
   bool pending;
   bool raw_body;
+  bool raw_headers;
   bool reused;
   bool retried;
   bool got_response;
@@ -170,20 +172,32 @@ static ant_http_header_t *ant_http_header_dup(const char *name, const char *valu
   return hdr;
 }
 
-static ant_http_header_t *ant_http_copy_headers(tlsuv_http_resp_t *resp) {
+static ant_http_header_t *ant_http_copy_headers(tlsuv_http_resp_t *resp, bool raw) {
+  const llhttp_t *parser = &resp->req->parser;
   ant_http_header_t *head = NULL;
-  ant_http_header_t **tail = &head;
-  tlsuv_http_hdr *hdr = NULL;
+  tlsuv_http_hdr *hdr = LIST_FIRST(&resp->headers);
 
-  LIST_FOREACH(hdr, &resp->headers, _next) {
+  // tlsuv swaps the content-length of an encoded response for chunked framing
+  if (raw && hdr && tlsuv_http_resp_header(resp, "content-encoding")) {
+    hdr = LIST_NEXT(hdr, _next);
+    if (parser->flags & F_CONTENT_LENGTH) {
+      char length[24];
+      snprintf(length, sizeof(length), "%" PRIu64, parser->content_length);
+      head = ant_http_header_dup("content-length", length);
+      if (!head) return NULL;
+    }
+  }
+
+  // the list holds the last header first
+  for (; hdr; hdr = LIST_NEXT(hdr, _next)) {
     ant_http_header_t *copy = ant_http_header_dup(hdr->name, hdr->value);
     if (!copy) {
       ant_http_headers_free(head);
       return NULL;
     }
 
-    *tail = copy;
-    tail = &copy->next;
+    copy->next = head;
+    head = copy;
   }
 
   return head;
@@ -571,7 +585,7 @@ static void ant_http_resp_cb(tlsuv_http_resp_t *resp, void *data) {
   req->got_response = true;
   req->response.status = resp->code;
   req->response.status_text = resp->status ? strdup(resp->status) : strdup("");
-  req->response.headers = ant_http_copy_headers(resp);
+  req->response.headers = ant_http_copy_headers(resp, req->raw_headers);
 
   if (!req->response.status_text || (resp->headers.lh_first && !req->response.headers)) {
     ant_http_finish(req, UV_ENOMEM, "out of memory");
@@ -708,6 +722,7 @@ int ant_http_request_start(
   req->loop = loop;
   req->chunked = options->chunked_body;
   req->raw_body = options->raw_body;
+  req->raw_headers = options->raw_headers;
   req->pool = options->pool && !options->pool->closing ? options->pool : NULL;
 
   req->host_url = ant_http_build_host_url(&parsed);

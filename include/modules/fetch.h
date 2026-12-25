@@ -9,3 +9,6 @@ void fetch_start_http(fetch_request_t *req);
 
 int has_pending_fetches(ant_t *js);
 ant_value_t ant_fetch(ant_params_t);
+
+__attribute__((cold, minsize)) 
+ant_value_t internal_fetch_library(ant_t *js);
