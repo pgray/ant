@@ -49,6 +49,16 @@ static bool check_if_branch(sv_parser_t *p, const sv_ast_t *branch) {
   return true;
 }
 
+static sv_ast_t *wrap_if_function(sv_parser_t *p, sv_ast_t *branch) {
+  if (!is_function_decl_stmt(branch)) return branch;
+  sv_ast_t *block = mk_plain(N_BLOCK);
+  block->flags = FN_SYNTHETIC;
+  block->src_off = branch->src_off;
+  block->src_end = branch->src_end;
+  sv_ast_list_push(p->js, ast_args_mut(block), branch);
+  return block;
+}
+
 static bool prologue_has_legacy_escape(const sv_parser_t *p, const sv_ast_list_t *list) {
   for (int i = 0; i < list->count; i++) {
     const sv_ast_t *stmt = list->items[i];
@@ -292,10 +302,12 @@ static sv_ast_t *parse_stmt(sv_parser_t *p) {
 
   l_while: {
     p->lx.st.consumed = 1;
+    ast_set_left(n, wrap_if_function(p, ast_left(n)));
     sv_ast_t *n = mk(N_WHILE);
     expect(p, TOK_LPAREN);
     ast_set_cond(n, parse_expr(p));
     expect(p, TOK_RPAREN);
+      ast_set_right(n, wrap_if_function(p, ast_right(n)));
     ast_set_body(n, parse_body_stmt(p));
     check_loop_body(p, ast_body(n));
     return n;

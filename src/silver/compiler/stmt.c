@@ -529,7 +529,10 @@ void compile_stmt(sv_compiler_t *c, sv_ast_t *node) {
       break;
 
     case N_FUNC:
-      if (ast_str(node) && !(node->flags & (FN_ARROW | FN_PAREN))) break;
+      if (function_declaration(node)) {
+        emit_annex_b_func_update(c, node);
+        break;
+      }
       compile_expr(c, node);
       emit_set_completion_from_stack(c);
       break;
@@ -808,50 +811,21 @@ void compile_try(sv_compiler_t *c, sv_ast_t *node) {
   merge_handler_close_floor(c, outer_close_floor);
 }
 
-// TODO: cleanup, reduce nesting
 static void hoist_switch_func_decls(sv_compiler_t *c, sv_ast_t *node) {
   for (int i = 0; i < ast_argc(node); i++) {
     sv_ast_t *cas = ast_arg(node, i);
     for (int j = 0; cas && j < ast_argc(cas); j++) {
-      sv_ast_t *stmt = ast_arg(cas, j);
-      if (!stmt) continue;
-      if (stmt->type == N_FUNC && ast_str(stmt) && !(stmt->flags & (FN_ARROW | FN_PAREN))) {
-        int local = ensure_local_at_depth(c, ast_str(stmt), ast_len(stmt), false, c->scope_depth);
-        if (!(c->locals[local].eval_flags & SV_EVAL_BIND_LEXICAL)) c->eval_scope_shareable = false;
-        c->locals[local].eval_flags |= SV_EVAL_BIND_LEXICAL;
-      } else if (!c->is_strict && (stmt->type == N_IF || stmt->type == N_LABEL)) {
-        sv_ast_list_t funcs = {0};
-        annex_b_collect_funcs(c->js, stmt, &funcs);
-        for (int k = 0; k < funcs.count; k++)
-          if (resolve_local(c, ast_str(funcs.items[k]), ast_len(funcs.items[k])) == -1)
-            add_local(c, ast_str(funcs.items[k]), ast_len(funcs.items[k]), false, c->scope_depth);
-      }
+      sv_ast_t *fn = function_declaration(ast_arg(cas, j));
+      if (!fn) continue;
+      int local = ensure_local_at_depth(c, ast_str(fn), ast_len(fn), false, c->scope_depth);
+      if (!(c->locals[local].eval_flags & SV_EVAL_BIND_LEXICAL)) c->eval_scope_shareable = false;
+      c->locals[local].eval_flags |= SV_EVAL_BIND_LEXICAL;
     }
   }
   for (int i = 0; i < ast_argc(node); i++) {
     sv_ast_t *cas = ast_arg(node, i);
-    for (int j = 0; cas && j < ast_argc(cas); j++) {
-      sv_ast_t *stmt = ast_arg(cas, j);
-      if (!stmt) continue;
-      if (stmt->type == N_FUNC && ast_str(stmt) && !(stmt->flags & (FN_ARROW | FN_PAREN))) hoist_one_func(c, stmt, false);
-      else if (!c->is_strict && (stmt->type == N_IF || stmt->type == N_LABEL)) {
-        sv_ast_list_t one = { .items = &ast_args(cas)->items[j], .count = 1, .cap = 1 };
-        hoist_func_decls(c, &one);
-      }
-    }
+    if (cas) hoist_func_decls(c, ast_args(cas));
   }
-}
-
-static void emit_switch_func_annex_b(sv_compiler_t *c, sv_ast_t *node) {
-  if (c->is_strict || !node || node->type != N_FUNC || !ast_str(node) || (node->flags & (FN_ARROW | FN_PAREN))) return;
-  if (annex_b_var_hoist_blocked(c, node)) return;
-  int annex_var = annex_b_var_local(c, node);
-  bool eval_annex_var = is_sloppy_eval(c) && find_eval_var(c, ast_str(node), ast_len(node)) >= 0;
-  if (annex_var < 0 && !eval_annex_var) return;
-  emit_get_var(c, ast_str(node), ast_len(node));
-  if (annex_var >= 0 && eval_annex_var) emit_op(c, OP_DUP);
-  if (annex_var >= 0) emit_put_local(c, annex_var);
-  if (eval_annex_var) emit_atom_op(c, OP_PUT_EVAL_FUNCTION, ast_str(node), ast_len(node));
 }
 
 static void hoist_switch_lexical_decls(sv_compiler_t *c, sv_ast_t *node) {
@@ -938,10 +912,7 @@ void compile_switch(sv_compiler_t *c, sv_ast_t *node) {
     for (int j = lexical_lb; j < lexical_ub; j++) c->locals[j].is_tdz = true;
     sv_ast_t *cas = ast_arg(node, i);
     int region = type_region_enter(c);
-    for (int j = 0; j < ast_argc(cas); j++) {
-      emit_switch_func_annex_b(c, ast_arg(cas, j));
-      compile_stmt(c, ast_arg(cas, j));
-    }
+    for (int j = 0; j < ast_argc(cas); j++) compile_stmt(c, ast_arg(cas, j));
     type_region_exit(c, region);
   }
 

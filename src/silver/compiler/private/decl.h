@@ -27,9 +27,7 @@ void hoist_var_decls(sv_compiler_t *c, sv_ast_t *node);
 void hoist_func_decls(sv_compiler_t *c, const sv_ast_list_t *stmts);
 void hoist_lexical_decls(sv_compiler_t *c, const sv_ast_list_t *stmts);
 void hoist_lexical_pattern(sv_compiler_t *c, sv_ast_t *pat, bool is_const);
-void hoist_one_func(sv_compiler_t *c, sv_ast_t *node, bool annex_b_update_var);
-int annex_b_var_local(sv_compiler_t *c, sv_ast_t *node);
-bool annex_b_var_hoist_blocked(sv_compiler_t *c, const sv_ast_t *fn);
+void emit_annex_b_func_update(sv_compiler_t *c, sv_ast_t *node);
 
 void compile_export_emit(sv_compiler_t *c, const char *name, uint32_t len);
 void compile_module_static_declaration_prologue(sv_compiler_t *c, const sv_ast_list_t *list);
@@ -38,8 +36,13 @@ void emit_closure(sv_compiler_t *c, int index);
 bool module_stmt_is_static_declaration(sv_ast_t *node);
 int split_param_binding(sv_compiler_t *c, int param_local);
 void collect_pattern_names(sv_ast_t *pat, sv_decl_names_t *out);
-void annex_b_collect_funcs(ant_t *js, sv_ast_t *node, sv_ast_list_t *out);
 bool should_emit_module_static_declarations(sv_compiler_t *c, sv_ast_t *body);
+
+static inline sv_ast_t *function_declaration(sv_ast_t *stmt) {
+  while (stmt && stmt->type == N_LABEL) stmt = ast_body(stmt);
+  bool declares = stmt && stmt->type == N_FUNC && ast_str(stmt) && !(stmt->flags & (FN_ARROW | FN_PAREN));
+  return declares ? stmt : NULL;
+}
 
 static inline void decl_names_init(sv_decl_names_t *names) {
   names->items = names->inline_items;

@@ -80,25 +80,22 @@ static void collect_var_names(sv_ast_t *node, sv_decl_names_t *out) {
   }
 }
 
-static inline bool is_function_declaration(sv_ast_t *node) {
-  return node && node->type == N_FUNC && ast_str(node) && !(node->flags & (FN_ARROW | FN_PAREN));
-}
-
 static void collect_lexical_names(const sv_ast_list_t *stmts, bool functions_lexical, sv_decl_names_t *lex, sv_decl_names_t *vars) {
   for (int i = 0; i < stmts->count; i++) {
     sv_ast_t *node = stmts->items[i];
     if (node && node->type == N_EXPORT) node = ast_left(node);
     if (!node) continue;
     
-    if (node->type == N_VAR && node->var_kind != SV_VAR_VAR) {
+    sv_ast_t *func = function_declaration(node);
+    if (func) {
+      decl_names_add(functions_lexical ? lex : vars, ast_str(func), ast_len(func), !(func->flags & (FN_ASYNC | FN_GENERATOR)));
+    } else if (node->type == N_VAR && node->var_kind != SV_VAR_VAR) {
       for (int j = 0; j < ast_argc(node); j++) {
         sv_ast_t *decl = ast_arg(node, j);
         if (decl && decl->type == N_VARDECL) collect_pattern_names(ast_left(decl), lex);
       }
     } else if (node->type == N_CLASS && ast_str(node) && (node->flags & FN_CLASS_DECL)) {
       decl_names_add(lex, ast_str(node), ast_len(node), false);
-    } else if (is_function_declaration(node)) {
-      decl_names_add(functions_lexical ? lex : vars, ast_str(node), ast_len(node), !(node->flags & (FN_ASYNC | FN_GENERATOR)));
     } else if (node->type == N_IMPORT_DECL) {
       for (int j = 0; j < ast_argc(node); j++) {
         sv_ast_t *spec = ast_arg(node, j);
@@ -416,18 +413,6 @@ void hoist_lexical_pattern(sv_compiler_t *c, sv_ast_t *pat,
   }
 }
 
-void annex_b_collect_funcs(ant_t *js, sv_ast_t *node, sv_ast_list_t *out) {
-  if (!node) return;
-  if (node->type == N_FUNC && ast_str(node) && !(node->flags & (FN_ARROW | FN_PAREN))) {
-    sv_ast_list_push(js, out, node);
-    return;
-  }
-  if (node->type == N_IF) {
-    annex_b_collect_funcs(js, ast_left(node), out);
-    annex_b_collect_funcs(js, ast_right(node), out);
-  } else if (node->type == N_LABEL) annex_b_collect_funcs(js, ast_body(node), out);
-}
-
 typedef struct annex_b_scope {
   sv_ast_t *node;
   const struct annex_b_scope *outer;
@@ -437,11 +422,7 @@ static bool pattern_binds(const sv_ast_t *pat, const sv_ast_t *name) {
   return ast_pattern_binds_name(pat, ast_str(name), ast_len(name));
 }
 
-static bool is_block_func_decl(const sv_ast_t *stmt) {
-  return stmt && stmt->type == N_FUNC && ast_str(stmt) && !(stmt->flags & (FN_ARROW | FN_PAREN));
-}
-
-static bool statement_declares_lexically(const sv_ast_t *stmt, const sv_ast_t *name) {
+static bool statement_declares_lexically(sv_ast_t *stmt, const sv_ast_t *name) {
   if (!stmt) return false;
   if (stmt->type == N_VAR && stmt->var_kind != SV_VAR_VAR) {
     for (int i = 0; i < ast_argc(stmt); i++) {
@@ -450,11 +431,12 @@ static bool statement_declares_lexically(const sv_ast_t *stmt, const sv_ast_t *n
     }
     return false;
   }
-  bool named = is_block_func_decl(stmt) || (stmt->type == N_CLASS && ast_str(stmt) && (stmt->flags & FN_CLASS_DECL));
+  if (stmt->type == N_LABEL) stmt = function_declaration(stmt);
+  bool named = stmt && (function_declaration(stmt) || (stmt->type == N_CLASS && ast_str(stmt) && (stmt->flags & FN_CLASS_DECL)));
   return named && ast_len(stmt) == ast_len(name) && memcmp(ast_str(stmt), ast_str(name), ast_len(name)) == 0;
 }
 
-static bool scope_declares_lexically(const sv_ast_t *scope, const sv_ast_t *name) {
+static bool scope_declares_lexically(sv_ast_t *scope, const sv_ast_t *name) {
   switch (scope->type) {
     case N_BLOCK:
       for (int i = 0; i < ast_argc(scope); i++)
@@ -462,7 +444,7 @@ static bool scope_declares_lexically(const sv_ast_t *scope, const sv_ast_t *name
       return false;
     case N_SWITCH:
       for (int i = 0; i < ast_argc(scope); i++) {
-        const sv_ast_t *cas = ast_arg(scope, i);
+        sv_ast_t *cas = ast_arg(scope, i);
         for (int j = 0; cas && j < ast_argc(cas); j++)
           if (statement_declares_lexically(ast_arg(cas, j), name)) return true;
       }
@@ -485,7 +467,7 @@ static void annex_b_collect_block_func(sv_compiler_t *c, sv_ast_t *fn, sv_ast_li
   sv_ast_list_push(c->js, blocked ? &c->var_hoist_blocked : out, fn);
 }
 
-bool annex_b_var_hoist_blocked(sv_compiler_t *c, const sv_ast_t *fn) {
+static bool annex_b_var_hoist_blocked(sv_compiler_t *c, const sv_ast_t *fn) {
   for (int i = 0; i < c->var_hoist_blocked.count; i++)
     if (c->var_hoist_blocked.items[i] == fn) return true;
   return false;
@@ -498,7 +480,8 @@ static void annex_b_collect_block_var_funcs(sv_compiler_t *c, sv_ast_t *node, sv
     case N_BLOCK:
       for (int i = 0; i < ast_argc(node); i++) {
         sv_ast_t *stmt = ast_arg(node, i);
-        if (is_block_func_decl(stmt)) annex_b_collect_block_func(c, stmt, out, enclosing);
+        sv_ast_t *fn = function_declaration(stmt);
+        if (fn) annex_b_collect_block_func(c, fn, out, enclosing);
         else annex_b_collect_block_var_funcs(c, stmt, out, &here);
       }
       break;
@@ -507,7 +490,8 @@ static void annex_b_collect_block_var_funcs(sv_compiler_t *c, sv_ast_t *node, sv
         sv_ast_t *cas = ast_arg(node, i);
         for (int j = 0; cas && j < ast_argc(cas); j++) {
           sv_ast_t *stmt = ast_arg(cas, j);
-          if (is_block_func_decl(stmt)) annex_b_collect_block_func(c, stmt, out, enclosing);
+          sv_ast_t *fn = function_declaration(stmt);
+          if (fn) annex_b_collect_block_func(c, fn, out, enclosing);
           else annex_b_collect_block_var_funcs(c, stmt, out, &here);
         }
       }
@@ -575,6 +559,8 @@ void hoist_lexical_decls(sv_compiler_t *c, const sv_ast_list_t *stmts) {
     if (!node) continue;
     sv_ast_t *decl_node = (node->type == N_EXPORT) ? ast_left(node) : node;
     if (!decl_node) continue;
+    sv_ast_t *func = function_declaration(decl_node);
+    if (func) decl_node = func;
 
     if (decl_node->type == N_VAR && decl_node->var_kind != SV_VAR_VAR) {
       bool is_using =
@@ -642,7 +628,7 @@ void hoist_lexical_decls(sv_compiler_t *c, const sv_ast_list_t *stmts) {
         else
           mark_export_binding(c, ast_str(decl_node), ast_len(decl_node));
       }
-    } else if (decl_node->type == N_FUNC && ast_str(decl_node) && !(decl_node->flags & (FN_ARROW | FN_PAREN))) {
+    } else if (func) {
       if (is_sloppy_eval(c) && c->scope_depth == 0)
         add_eval_var(c, ast_str(decl_node), ast_len(decl_node), false);
       else {
@@ -661,16 +647,6 @@ void hoist_lexical_decls(sv_compiler_t *c, const sv_ast_list_t *stmts) {
           mark_export_binding_as(c, ast_str(decl_node), ast_len(decl_node), "default", 7);
         else
           mark_export_binding(c, ast_str(decl_node), ast_len(decl_node));
-      }
-    }
-    if (!c->is_strict && (decl_node->type == N_IF || decl_node->type == N_LABEL)) {
-      sv_ast_list_t funcs = {0};
-      annex_b_collect_funcs(c->js, decl_node, &funcs);
-      for (int j = 0; j < funcs.count; j++) {
-        sv_ast_t *fn = funcs.items[j];
-        if (is_sloppy_eval(c) && c->scope_depth == 0) add_eval_var(c, ast_str(fn), ast_len(fn), true);
-        else if (resolve_local(c, ast_str(fn), ast_len(fn)) == -1)
-          add_local(c, ast_str(fn), ast_len(fn), false, c->scope_depth);
       }
     }
     if (!c->is_strict && c->scope_depth == 0) {
@@ -745,7 +721,7 @@ void emit_closure(sv_compiler_t *c, int index) {
   if (child->needs_eval_env) emit_u32(c, scope);
 }
 
-int annex_b_var_local(sv_compiler_t *c, sv_ast_t *node) {
+static int annex_b_var_local(sv_compiler_t *c, sv_ast_t *node) {
   if (is_sloppy_eval(c)) return -1;
   int local = resolve_local_at_depth(c, ast_str(node), ast_len(node), 0);
   if (local < 0 || (c->locals[local].eval_flags & SV_EVAL_BIND_LEXICAL)) return -1;
@@ -753,44 +729,39 @@ int annex_b_var_local(sv_compiler_t *c, sv_ast_t *node) {
   return local;
 }
 
-void hoist_one_func(sv_compiler_t *c, sv_ast_t *node, bool annex_b_update_var) {
+static void hoist_one_func(sv_compiler_t *c, sv_ast_t *node) {
   sv_func_t *fn = compile_function_body(c, node, SV_COMPILE_SCRIPT);
   if (!fn) return;
   int idx = add_constant(c, mkref(kTypeFunctionInfo, fn));
   emit_closure(c, idx);
   emit_set_function_name(c, ast_str(node), ast_len(node));
-  if (annex_b_var_hoist_blocked(c, node)) annex_b_update_var = false;
-  int annex_var = annex_b_update_var ? annex_b_var_local(c, node) : -1;
-  bool eval_annex_var = annex_b_update_var && is_sloppy_eval(c) && find_eval_var(c, ast_str(node), ast_len(node)) >= 0;
-  if (annex_var >= 0 || eval_annex_var) emit_op(c, OP_DUP);
   if (is_sloppy_eval(c) && c->scope_depth == 0) {
     bool declared = find_eval_var(c, ast_str(node), ast_len(node)) >= 0;
     if (declared) emit_atom_op(c, OP_PUT_EVAL_FUNCTION, ast_str(node), ast_len(node));
     else emit_op(c, OP_POP);
-  } else {
-    int local = resolve_local(c, ast_str(node), ast_len(node));
-    int spill = resolve_spill(c, ast_str(node), ast_len(node));
-    if (spill >= 0 && (local < 0 || c->locals[local].depth < c->spills[spill].depth)) emit_spill_define(c, spill);
-    else emit_put_local(c, local);
+    return;
   }
-  if (annex_var >= 0) emit_put_local(c, annex_var);
-  if (eval_annex_var) emit_atom_op(c, OP_PUT_EVAL_FUNCTION, ast_str(node), ast_len(node));
+  int local = resolve_local(c, ast_str(node), ast_len(node));
+  int spill = resolve_spill(c, ast_str(node), ast_len(node));
+  if (spill >= 0 && (local < 0 || c->locals[local].depth < c->spills[spill].depth)) emit_spill_define(c, spill);
+  else emit_put_local(c, local);
 }
 
 void hoist_func_decls(sv_compiler_t *c, const sv_ast_list_t *stmts) {
   for (int i = 0; i < stmts->count; i++) {
     sv_ast_t *node = stmts->items[i];
-    if (node && node->type == N_EXPORT && ast_left(node))
-      node = ast_left(node);
-    if (!node) continue;
-    if (node->type == N_FUNC && ast_str(node) && !(node->flags & (FN_ARROW | FN_PAREN))) {
-      hoist_one_func(c, node, !c->is_strict && c->scope_depth > 0);
-    }
-    if (!c->is_strict && (node->type == N_IF || node->type == N_LABEL)) {
-      sv_ast_list_t funcs = {0};
-      annex_b_collect_funcs(c->js, node, &funcs);
-      for (int j = 0; j < funcs.count; j++)
-        hoist_one_func(c, funcs.items[j], false);
-    }
+    if (node && node->type == N_EXPORT) node = ast_left(node);
+    sv_ast_t *func = function_declaration(node);
+    if (func) hoist_one_func(c, func);
   }
+}
+
+void emit_annex_b_func_update(sv_compiler_t *c, sv_ast_t *node) {
+  if (c->is_strict || c->scope_depth == 0 || annex_b_var_hoist_blocked(c, node)) return;
+  int var = annex_b_var_local(c, node);
+  bool eval_var = is_sloppy_eval(c) && find_eval_var(c, ast_str(node), ast_len(node)) >= 0;
+  if (var < 0 && !eval_var) return;
+  emit_get_var(c, ast_str(node), ast_len(node));
+  if (var >= 0) emit_put_local(c, var);
+  else emit_atom_op(c, OP_PUT_EVAL_FUNCTION, ast_str(node), ast_len(node));
 }

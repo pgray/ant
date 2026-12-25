@@ -608,6 +608,7 @@ static syntax_exported_t syntax_export_node(
     syntax_add_common(ctx, &out, "ImportExpression");
     return out;
   case N_BLOCK:
+    if (node->flags & FN_SYNTHETIC) return syntax_export_node(ctx, ast_arg(node, 0), role);
     syntax_set(ctx, out.value, "body", syntax_export_list(ctx, ast_args(node), SYNTAX_ROLE_STATEMENT, &out));
     syntax_add_common(ctx, &out, "BlockStatement");
     return out;
