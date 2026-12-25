@@ -372,6 +372,49 @@ fn udp_round_trip() {
   assert!(lock(&blocked.0.nat).udp.is_empty());
 }
 
+fn udp_flows(net: &Net<TestHost>) -> Vec<u16> {
+  lock(&net.nat).udp.iter().flatten().map(|udp| udp.guest_port).collect()
+}
+
+#[test]
+fn udp_flows_expire_when_idle() {
+  let net = start(allow_host(), Vec::new());
+  let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port = server.local_addr().unwrap().port();
+  net.0.handle_frame(&guest_udp_frame(HOST_IP, 54000, port, b"idle"));
+  assert_eq!(udp_flows(&net.0), [54000]);
+
+  // Traffic on one flow keeps it alive while its idle neighbour goes away.
+  let started = Instant::now();
+  while started.elapsed() < UDP_IDLE * 2 {
+    net.0.handle_frame(&guest_udp_frame(HOST_IP, 54001, port, b"busy"));
+    std::thread::sleep(UDP_IDLE / 10);
+  }
+  assert_eq!(udp_flows(&net.0), [54001]);
+
+  // The worker must wake up on its own to drop the last flow.
+  let deadline = Instant::now() + UDP_IDLE * 6;
+  while !udp_flows(&net.0).is_empty() {
+    assert!(Instant::now() < deadline, "idle UDP flow never expired");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+}
+
+#[test]
+fn udp_flow_count_is_capped() {
+  let net = start(allow_host(), Vec::new());
+  let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port = server.local_addr().unwrap().port();
+  let last = 40000 + UDP_MAX_FLOWS as u16 + 20;
+  for guest_port in 40000..=last {
+    net.0.handle_frame(&guest_udp_frame(HOST_IP, guest_port, port, b"flow"));
+    assert!(udp_flows(&net.0).len() <= UDP_MAX_FLOWS);
+  }
+  let flows = udp_flows(&net.0);
+  assert!(flows.contains(&last), "the newest flow must survive");
+  assert!(!flows.contains(&40000), "the idlest flow must make room");
+}
+
 #[test]
 fn backlog_overflow_is_counted_not_queued() {
   let net = start(Policy::default(), Vec::new());

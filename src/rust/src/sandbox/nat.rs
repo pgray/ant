@@ -22,6 +22,9 @@ const DUP_ACK_THRESHOLD: u8 = 3;
 const MAX_BACKOFF_SHIFT: u32 = 4;
 const RETRANSMIT_AFTER: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 1000 });
 const TICK_MS: libc::c_int = if cfg!(test) { 50 } else { 250 };
+// RFC 4787 asks for UDP mappings to live at least two minutes without traffic.
+const UDP_IDLE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 120_000 });
+const UDP_MAX_FLOWS: usize = 256;
 
 pub(crate) trait Host: Send + Sync + Sized + 'static {
   fn rx_ready(&self, net: &Net<Self>);
@@ -209,6 +212,7 @@ struct Udp {
   peer_ip: u32,
   peer_port: u16,
   guest_mac: [u8; MAC_LEN],
+  used_at: Instant,
 }
 
 struct Forward {
@@ -637,6 +641,23 @@ impl Nat {
     })
   }
 
+  fn evict_idlest_udp(&mut self) {
+    if self.udp.iter().flatten().count() < UDP_MAX_FLOWS {
+      return;
+    }
+    if let Some(slot) = self.udp.iter_mut().filter(|slot| slot.is_some()).min_by_key(|slot| slot.as_ref().map(|u| u.used_at)) {
+      *slot = None;
+    }
+  }
+
+  fn expire_udp(&mut self, now: Instant) {
+    for slot in &mut self.udp {
+      if slot.as_ref().is_some_and(|udp| now.saturating_duration_since(udp.used_at) >= UDP_IDLE) {
+        *slot = None;
+      }
+    }
+  }
+
   fn insert_udp(&mut self, udp: Udp) -> usize {
     match self.udp.iter().position(Option::is_none) {
       Some(index) => {
@@ -830,6 +851,7 @@ impl<H: Host> Net<H> {
           self.log_blocked("udp", flow.dst_ip, flow.dst_port);
           return;
         }
+        nat.evict_idlest_udp();
         let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { return };
         let peer = (Ipv4Addr::from(connect_ip(flow.dst_ip)), flow.dst_port);
         if sock.set_nonblocking(true).is_err() || sock.connect(peer).is_err() {
@@ -845,11 +867,16 @@ impl<H: Host> Net<H> {
           peer_ip: flow.dst_ip,
           peer_port: flow.dst_port,
           guest_mac: flow.guest_mac,
+          used_at: Instant::now(),
         })
       }
     };
 
-    let failed = match nat.udp.get(index).and_then(Option::as_ref).map(|u| u.sock.send(payload)) {
+    let sent = nat.udp.get_mut(index).and_then(Option::as_mut).map(|udp| {
+      udp.used_at = Instant::now();
+      udp.sock.send(payload)
+    });
+    let failed = match sent {
       Some(Err(err)) => !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
       _ => false,
     };
@@ -957,7 +984,7 @@ impl<H: Host> Net<H> {
     revents & libc::POLLERR == 0
   }
 
-  fn service_udp(&self, udp: &Udp, revents: libc::c_short) -> bool {
+  fn service_udp(&self, udp: &mut Udp, revents: libc::c_short) -> bool {
     if revents & libc::POLLIN == 0 {
       return revents & libc::POLLERR == 0;
     }
@@ -967,6 +994,7 @@ impl<H: Host> Net<H> {
         Ok(0) => return false,
         Ok(read) => {
           let Some(data) = buf.get(..read) else { return false };
+          udp.used_at = Instant::now();
           net::send_udp(&mut Port(self), &udp.guest_mac, udp.peer_ip, udp.guest_ip, udp.peer_port, udp.guest_port, data);
         }
         Err(err) if err.kind() == ErrorKind::Interrupted => {}
@@ -1017,8 +1045,7 @@ impl<H: Host> Net<H> {
       watches.clear();
       self.collect_watches(&mut fds, &mut watches);
 
-      let timeout = if self.needs_tick() { TICK_MS } else { -1 };
-      let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+      let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, self.poll_timeout()) };
       if ready < 0 {
         continue;
       }
@@ -1043,7 +1070,7 @@ impl<H: Host> Net<H> {
           }
           Watch::Udp(index, id) => {
             let Some(slot) = nat.udp.get_mut(index) else { continue };
-            let alive = match slot.as_ref().filter(|udp| udp.id == id) {
+            let alive = match slot.as_mut().filter(|udp| udp.id == id) {
               Some(udp) => self.service_udp(udp, pfd.revents),
               None => continue,
             };
@@ -1058,11 +1085,19 @@ impl<H: Host> Net<H> {
       for conn in nat.tcp.iter_mut().flatten() {
         conn.tick(self, now);
       }
+      nat.expire_udp(now);
     }
   }
 
-  fn needs_tick(&self) -> bool {
-    lock(&self.nat).tcp.iter().flatten().any(|conn| conn.awaiting_guest() || conn.has_unsent())
+  fn poll_timeout(&self) -> libc::c_int {
+    let nat = lock(&self.nat);
+    if nat.tcp.iter().flatten().any(|conn| conn.awaiting_guest() || conn.has_unsent()) {
+      return TICK_MS;
+    }
+    match nat.udp.iter().flatten().map(|udp| udp.used_at).min() {
+      Some(oldest) => UDP_IDLE.saturating_sub(oldest.elapsed()).as_millis() as libc::c_int + 1,
+      None => -1,
+    }
   }
 }
 
