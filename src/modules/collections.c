@@ -1400,16 +1400,30 @@ static ant_value_t set_record_close_keys_iterator(ant_t *js, ant_value_t iterato
   return Ant_Exception_Pending(js) ? Ant_Exception_Current(js) : Ant_Value_Undefined;
 }
 
-static ant_value_t set_record_for_each_key(ant_t *js, set_record_t *record, set_key_cb cb, void *ctx) {
+typedef struct {
+  ant_value_t iterator;
+  ant_value_t next;
+} set_record_keys_t;
+
+static ant_value_t set_record_open_keys(ant_t *js, set_record_t *record, set_record_keys_t *keys) {
   ant_value_t iterator = sv_vm_call(js->vm, js, record->keys, record->obj, NULL, 0, NULL, Ant_Value_Undefined);
   if (is_err(iterator)) return iterator;
   if (!is_object_type(iterator))
     return js_mkerr_typed(js, JS_ERR_TYPE, "Set keys() result is not an iterator");
 
+  keys->iterator = iterator;
   ant_value_t next_fn = js_getprop_fallback(js, iterator, "next");
   if (is_err(next_fn)) return next_fn;
   if (!is_callable(next_fn))
     return js_mkerr_typed(js, JS_ERR_TYPE, "Set keys() iterator has no callable next method");
+
+  keys->next = next_fn;
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t set_record_each_key(ant_t *js, const set_record_keys_t *keys, set_key_cb cb, void *ctx) {
+  ant_value_t iterator = keys->iterator;
+  ant_value_t next_fn = keys->next;
 
   while (true) {
     ant_value_t next = sv_vm_call(js->vm, js, next_fn, iterator, NULL, 0, NULL, Ant_Value_Undefined);
@@ -1439,6 +1453,12 @@ static ant_value_t set_record_for_each_key(ant_t *js, set_record_t *record, set_
   }
 }
 
+static ant_value_t set_record_for_each_key(ant_t *js, set_record_t *record, set_key_cb cb, void *ctx) {
+  set_record_keys_t keys;
+  ant_value_t opened = set_record_open_keys(js, record, &keys);
+  return is_err(opened) ? opened : set_record_each_key(js, &keys, cb, ctx);
+}
+
 typedef struct {
   collection_table_t *out_set;
   collection_table_t *this_set;
@@ -1466,8 +1486,11 @@ static ant_value_t set_union(ant_params_t) {
   if (is_err(out)) return out;
   set_build_ctx_t build = { out_set, this_set };
 
+  set_record_keys_t keys;
+  ant_value_t opened = set_record_open_keys(js, &other, &keys);
+  if (is_err(opened)) return opened;
   if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
-  ant_value_t result = set_record_for_each_key(js, &other, set_add_key_cb, &build);
+  ant_value_t result = set_record_each_key(js, &keys, set_add_key_cb, &build);
 
   return is_err(result) ? result : out;
 }
@@ -1556,11 +1579,10 @@ static ant_value_t set_difference(ant_params_t) {
     return out;
   }
 
-  if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
-
   if (scan) {
+    if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
     set_iterator_state_t it;
-    collections_set_iter_open(&it, this_set, ITER_TYPE_SET_VALUES);
+    collections_set_iter_open(&it, out_set, ITER_TYPE_SET_VALUES);
     ant_value_t result = out;
     for (set_entry_t *each; (each = set_iter_take(&it));) {
       bool has = false;
@@ -1579,8 +1601,12 @@ static ant_value_t set_difference(ant_params_t) {
     return result;
   }
 
+  set_record_keys_t keys;
+  ant_value_t opened = set_record_open_keys(js, &other, &keys);
+  if (is_err(opened)) return opened;
+  if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
   set_build_ctx_t build = { out_set, this_set };
-  ant_value_t result = set_record_for_each_key(js, &other, set_delete_key_cb, &build);
+  ant_value_t result = set_record_each_key(js, &keys, set_delete_key_cb, &build);
 
   return is_err(result) ? result : out;
 }
@@ -1607,9 +1633,12 @@ static ant_value_t set_symmetricDifference(ant_params_t) {
   ant_value_t out = collections_set_create(js, &out_set);
   if (is_err(out)) return out;
 
+  set_record_keys_t keys;
+  ant_value_t opened = set_record_open_keys(js, &other, &keys);
+  if (is_err(opened)) return opened;
   if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
   set_build_ctx_t build = { out_set, this_set };
-  ant_value_t result = set_record_for_each_key(js, &other, set_symmetric_difference_key_cb, &build);
+  ant_value_t result = set_record_each_key(js, &keys, set_symmetric_difference_key_cb, &build);
   return is_err(result) ? result : out;
 }
 

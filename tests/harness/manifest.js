@@ -802,6 +802,7 @@ export function targets() {
     'test_server_graceful_stop.cjs',
     'test_server_host_header.cjs',
     'test_server_request_limits.cjs',
+    'test_set_methods_live_receiver.cjs',
     'test_set_prototype_non_extensible.cjs',
     'test_shape_deep_chain.cjs',
     'test_shape_proto_identity.cjs',
