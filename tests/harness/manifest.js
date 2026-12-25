@@ -154,6 +154,7 @@ export function targets() {
     'test_bigint.js',
     'test_bigint_division.cjs',
     'test_bigint_literal_syntax.cjs',
+    'test_bigint_shift_counts.cjs',
     'test_bigint_string_parse.cjs',
     'test_bigint_symbol_receivers.cjs',
     'test_bigint_to_number_throws.cjs',

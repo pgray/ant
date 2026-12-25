@@ -6,6 +6,7 @@
 #include "ant.h"
 #include "cfunc.h"
 #include "ascii.h"
+#include "index.h"
 #include "internal.h"
 #include "errors.h"
 #include "gc/roots.h"
@@ -1405,9 +1406,13 @@ static inline bool bigint_is_odd(ant_t *js, ant_value_t v) {
   return (limbs[0] & 1u) != 0;
 }
 
+static ant_value_t bigint_too_big(ant_t *js) {
+  return js_mkerr_typed(js, JS_ERR_RANGE, "Maximum BigInt size exceeded");
+}
+
 static inline ant_value_t bigint_pow2(ant_t *js, uint64_t bits) {
   uint64_t limb_index_u64 = bits >> 5;
-  if (limb_index_u64 > SIZE_MAX - 1) return js_mkerr(js, "oom");
+  if (limb_index_u64 >= UINT32_MAX) return bigint_too_big(js);
 
   size_t count = (size_t)limb_index_u64 + 1;
   uint32_t *limbs = limb_alloc(count);
@@ -1420,7 +1425,7 @@ static inline ant_value_t bigint_pow2(ant_t *js, uint64_t bits) {
   return out;
 }
 
-ant_value_t bigint_shift_left(ant_t *js, ant_value_t value, uint64_t shift) {
+static ant_value_t bigint_shift_left(ant_t *js, ant_value_t value, uint64_t shift) {
   if (shift == 0) return value;
 
   size_t count = 0;
@@ -1429,7 +1434,7 @@ ant_value_t bigint_shift_left(ant_t *js, ant_value_t value, uint64_t shift) {
   if (limbs_is_zero(limbs, count)) return value;
 
   uint64_t limb_shift_u64 = shift >> 5;
-  if (limb_shift_u64 > SIZE_MAX - count - 1u) return js_mkerr(js, "oom");
+  if (limb_shift_u64 >= UINT32_MAX - count) return bigint_too_big(js);
   size_t capacity = count + (size_t)limb_shift_u64 + 1u;
   bool negative = bigint_is_negative(js, value);
 
@@ -1451,7 +1456,7 @@ ant_value_t bigint_shift_left(ant_t *js, ant_value_t value, uint64_t shift) {
     : bigint_from_limbs(js, result, rlen, negative);
 }
 
-ant_value_t bigint_shift_right(ant_t *js, ant_value_t value, uint64_t shift) {
+static ant_value_t bigint_shift_right(ant_t *js, ant_value_t value, uint64_t shift) {
   if (shift == 0) return value;
 
   size_t count = 0;
@@ -1489,9 +1494,16 @@ ant_value_t bigint_shift_right(ant_t *js, ant_value_t value, uint64_t shift) {
     : bigint_from_limbs(js, result, qlen, negative);
 }
 
-ant_value_t bigint_shift_right_logical(ant_t *js, ant_value_t value, uint64_t shift) {
-  (void)value;
-  (void)shift;
+ant_value_t bigint_shift(ant_t *js, ant_value_t value, ant_value_t count, bool left) {
+  size_t limb_count = 0;
+  const uint32_t *limbs = bigint_limbs(js, count, &limb_count);
+  uint64_t shift = bigint_abs_bitlen_limbs(limbs, limb_count) > 64 ? UINT64_MAX : bigint_extract_u64(limbs, limb_count, 0);
+
+  if (bigint_is_negative(js, count)) left = !left;
+  return left ? bigint_shift_left(js, value, shift) : bigint_shift_right(js, value, shift);
+}
+
+ant_value_t bigint_shift_right_logical(ant_t *js) {
   return js_mkerr_typed(js, JS_ERR_TYPE, "BigInts have no unsigned right shift, use >> instead");
 }
 
@@ -1665,39 +1677,30 @@ static ant_value_t builtin_BigInt(ant_params_t) {
   return bigint_from_value(js, args[0]);
 }
 
-static ant_value_t bigint_to_u64(ant_t *js, ant_value_t value, uint64_t *out) {
-  if (!bigint_parse_u64(js, value, out)) {
-    return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid bits");
-  }
-  return Ant_Value_Undefined;
-}
+static ant_value_t bigint_wrap_args(
+  ant_t *js, ant_value_t *args, int nargs, uint64_t *bits, uint64_t *length, ant_value_t *value
+) {
+  size_t index = 0;
+  ant_value_t status = js_to_index_fast(js, nargs > 0 ? args[0] : Ant_Value_Undefined, &index);
+  if (is_err(status)) return status;
 
-ant_value_t bigint_asint_bits(ant_t *js, ant_value_t arg, uint64_t *bits_out) {
-  if (vtype(arg) == kTypeBigInt) return bigint_to_u64(js, arg, bits_out);
+  *value = bigint_to_bigint(js, nargs > 1 ? args[1] : Ant_Value_Undefined);
+  if (is_err(*value)) return *value;
 
-  double bits = js_to_number(js, arg);
-  if (!isfinite(bits) || bits < 0 || bits != floor(bits)) {
-    return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid bits");
-  }
-
-  if (bits > 18446744073709551615.0) {
-    return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid bits");
-  }
-
-  *bits_out = (uint64_t)bits;
+  size_t count = 0;
+  const uint32_t *limbs = bigint_limbs(js, *value, &count);
+  *bits = index;
+  *length = bigint_abs_bitlen_limbs(limbs, count);
   return Ant_Value_Undefined;
 }
 
 static ant_value_t builtin_BigInt_asIntN(ant_params_t) {
-  if (nargs < 2) return js_mkerr(js, "BigInt.asIntN requires 2 arguments");
-
-  uint64_t bits = 0;
-  ant_value_t err = bigint_asint_bits(js, args[0], &bits);
+  uint64_t bits, length;
+  ant_value_t value;
+  ant_value_t err = bigint_wrap_args(js, args, nargs, &bits, &length, &value);
   if (is_err(err)) return err;
-
-  ant_value_t value = bigint_to_bigint(js, args[1]);
-  if (is_err(value)) return value;
   if (bits == 0) return js_mkbigint(js, "0", 1, false);
+  if (length < bits) return value;
 
   ant_value_t mod = bigint_pow2(js, bits);
   if (is_err(mod)) return mod;
@@ -1724,15 +1727,12 @@ static ant_value_t builtin_BigInt_asIntN(ant_params_t) {
 }
 
 static ant_value_t builtin_BigInt_asUintN(ant_params_t) {
-  if (nargs < 2) return js_mkerr(js, "BigInt.asUintN requires 2 arguments");
-
-  uint64_t bits = 0;
-  ant_value_t err = bigint_asint_bits(js, args[0], &bits);
+  uint64_t bits, length;
+  ant_value_t value;
+  ant_value_t err = bigint_wrap_args(js, args, nargs, &bits, &length, &value);
   if (is_err(err)) return err;
-
-  ant_value_t value = bigint_to_bigint(js, args[1]);
-  if (is_err(value)) return value;
   if (bits == 0) return js_mkbigint(js, "0", 1, false);
+  if (length <= bits && !bigint_is_negative(js, value)) return value;
 
   ant_value_t mod = bigint_pow2(js, bits);
   if (is_err(mod)) return mod;
