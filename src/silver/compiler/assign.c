@@ -49,6 +49,7 @@ static bool match_self_append_local(
   if (local < 0 || c->locals[local].is_const) return false;
   if (c->locals[local].is_tdz) return false;
   if (c->locals[local].depth == -1 && c->arguments_local >= 0) return false;
+  if (c->locals[local].binding.exports) return false; // importers see every write
 
   sv_ast_t *rhs = NULL;
   self_append_rhs_kind_t rhs_kind = SELF_APPEND_EXPR;
@@ -542,7 +543,7 @@ void compile_assign(sv_compiler_t *c, sv_ast_t *node) {
 
     if (op == TOK_PLUS_ASSIGN && !shadowed) {
       int slot = resolve_local_slot(c, ast_str(target), ast_len(target));
-      if (slot >= 0 && !c->locals[slot + c->param_locals].is_const) {
+      if (slot >= 0 && !c->locals[slot + c->param_locals].is_const && !c->locals[slot + c->param_locals].binding.exports) {
         sv_ast_t *rhs = ast_right(node);
         bool rhs_pure = rhs && (
           rhs->type == N_NUMBER || rhs->type == N_STRING ||
