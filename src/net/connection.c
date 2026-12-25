@@ -144,6 +144,13 @@ static void ant_conn_timeout_cb(uv_timer_t *handle) {
     return;
   }
 
+  // a peer that still takes parts of a large write is active
+  size_t queued = ant_conn_write_queue_size(conn);
+  if (queued > 0 && conn->bytes_queued - queued > conn->timeout_bytes_flushed) {
+    ant_conn_restart_timer(conn);
+    return;
+  }
+
   conn->timeout_deadline = 0;
   if (listener && listener->callbacks.on_timeout) {
     listener->callbacks.on_timeout(conn, listener->user_data);
@@ -160,6 +167,7 @@ static void ant_conn_restart_timer(ant_conn_t *conn) {
     return;
   }
 
+  conn->timeout_bytes_flushed = conn->bytes_queued - ant_conn_write_queue_size(conn);
   conn->timeout_deadline = uv_now(conn->timer.loop) + conn->timeout_ms;
   if (uv_is_active((uv_handle_t *)&conn->timer) && conn->timer_fires_at <= conn->timeout_deadline) return;
 
@@ -253,8 +261,10 @@ static void ant_conn_write_cb_impl(uv_write_t *req, int status) {
   GC_UV_CALLBACK();
   ant_conn_write_req_t *wr = (ant_conn_write_req_t *)req;
 
-  if (status >= 0 && wr->conn)
+  if (status >= 0 && wr->conn) {
     wr->conn->bytes_written += (uint64_t)wr->buf.len;
+    if (!wr->conn->timeout_reads_only) ant_conn_restart_timer(wr->conn);
+  }
   ant_conn_write_finish(wr, status);
 }
 
@@ -912,12 +922,13 @@ int ant_conn_write(ant_conn_t *conn, char *data, size_t len, ant_conn_write_cb c
   wr->cb = cb;
   wr->user_data = user_data;
 
-  if (!conn->timeout_reads_only) ant_conn_restart_timer(conn);
   if (conn->connect) {
     if (conn->early_writes_tail) conn->early_writes_tail->next = wr;
     else conn->early_writes = wr;
     conn->early_writes_tail = wr;
     conn->early_bytes += len;
+    conn->bytes_queued += len;
+    if (!conn->timeout_reads_only) ant_conn_restart_timer(conn);
     return 0;
   }
 
@@ -928,6 +939,8 @@ int ant_conn_write(ant_conn_t *conn, char *data, size_t len, ant_conn_write_cb c
     return rc;
   }
 
+  conn->bytes_queued += len;
+  if (!conn->timeout_reads_only) ant_conn_restart_timer(conn);
   return 0;
 }
 

@@ -822,6 +822,7 @@ export function targets() {
     'test_server_context_shape.cjs',
     'test_server_graceful_stop.cjs',
     'test_server_host_header.cjs',
+    'test_server_idle_timeout_download.cjs',
     'test_server_request_limits.cjs',
     'test_server_stream_error_aborts.cjs',
     'test_set_methods_live_receiver.cjs',

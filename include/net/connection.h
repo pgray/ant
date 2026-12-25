@@ -40,6 +40,8 @@ struct ant_conn_s {
   uint64_t timer_fires_at;
   uint64_t bytes_read;
   uint64_t bytes_written;
+  uint64_t bytes_queued;
+  uint64_t timeout_bytes_flushed;
   
   uint16_t local_port;
   uint16_t remote_port;
