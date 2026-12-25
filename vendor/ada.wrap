@@ -1,6 +1,7 @@
 [wrap-git]
 url = https://github.com/ada-url/ada.git
-revision = v4.0.0
+# v4.0.0
+revision = b12a893a45809da8103bb4f1e2f6f5ee13f9100b
 depth = 1
 patch_directory = ada
 

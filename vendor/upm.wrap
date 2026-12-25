@@ -1,6 +1,7 @@
 [wrap-git]
 url = https://github.com/unjs/upm.git
-revision = v1.5.1
+# v1.5.1
+revision = 4c4d81f85d906b9c4610dbdff21bb4f3d0bc7896
 depth = 1
 patch_directory = upm
 diff_files = patches/upm-ant-directories.patch, patches/upm-foreign-read-source.patch, patches/upm-ant-layout-names.patch, patches/upm-fallback-registry.patch, patches/upm-fallback-tarballs.patch, patches/upm-cli-hooks.patch, patches/upm-shared-leaves.patch, patches/upm-exec-progress.patch, patches/upm-platform-string-lists.patch, patches/upm-default-release-age.patch, patches/upm-pnpm-workspace-packages.patch, patches/upm-exec-install-hook.patch
