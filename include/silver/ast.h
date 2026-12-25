@@ -11,6 +11,7 @@
 
 typedef enum: uint8_t {
   SV_PARSE_SCRIPT,
+  SV_PARSE_EVAL,
   SV_PARSE_MODULE,
   SV_PARSE_REPL,
   SV_PARSE_DETECT,

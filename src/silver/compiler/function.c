@@ -76,8 +76,7 @@ static bool check_function_param_names(ant_t *js, sv_ast_t *fn, bool strict, boo
 static bool function_has_own_use_strict(ant_t *js, sv_ast_t *fn) {
   if (ast_body(fn) && ast_body(fn)->type == N_BLOCK) for (int i = 0; i < ast_argc(ast_body(fn)); i++) {
     sv_ast_t *stmt = ast_arg(ast_body(fn), i);
-    if (!stmt || stmt->type == N_EMPTY) continue;
-    if (stmt->type != N_STRING) break;
+    if (!stmt || stmt->type != N_STRING) break;
     if (sv_ast_is_use_strict(js, stmt)) return true;
   }
   return false;

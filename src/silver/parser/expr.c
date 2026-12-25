@@ -1,24 +1,26 @@
 #include "parser_internal.h"
 
+sv_ast_t *parse_private_name(sv_parser_t *p) {
+  ant_offset_t name_off = p->lx.st.pos;
+  p->lx.st.consumed = 1;
+  sv_lexer_next(&p->lx);
+  if (p->lx.st.toff != name_off || !is_private_ident_like_tok(p->lx.st.tok)) {
+    SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "private field name expected");
+    return NULL;
+  }
+  sv_ast_t *name = mk_private_ident_from_tok(p);
+  p->lx.st.consumed = 1;
+  return name;
+}
+
 sv_ast_t *parse_member_suffix(sv_parser_t *p, sv_ast_t *left, uint8_t la) {
   if (la == TOK_DOT) {
     p->lx.st.consumed = 1;
     sv_lexer_next(&p->lx);
     sv_ast_t *mem = mk(N_MEMBER);
     ast_set_left(mem, left);
-    if (p->lx.st.tok == TOK_HASH) {
-      p->lx.st.consumed = 1;
-      sv_lexer_next(&p->lx);
-      if (!is_private_ident_like_tok(p->lx.st.tok)) {
-        SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "private field name expected");
-        return mk(N_EMPTY);
-      }
-      ast_set_right(mem, mk_private_ident_from_tok(p));
-      p->lx.st.consumed = 1;
-    } else {
-      ast_set_right(mem, parse_dot_property_name(p));
-      if (!ast_right(mem)) return mk(N_EMPTY);
-    }
+    ast_set_right(mem, p->lx.st.tok == TOK_HASH ? parse_private_name(p) : parse_dot_property_name(p));
+    if (!ast_right(mem)) return mk(N_EMPTY);
     mem->src_off = left ? left->src_off : mem->src_off;
     mem->src_end = ast_right(mem) ? ast_right(mem)->src_end : (uint32_t)(p->lx.st.toff + p->lx.st.tlen);
     return mem;
@@ -105,17 +107,8 @@ static sv_ast_t *parse_call(sv_parser_t *p) {
         call->flags |= FN_OPTIONAL_BASE;
         n = call;
         continue;
-      } else if (p->lx.st.tok == TOK_HASH) {
-        p->lx.st.consumed = 1;
-        sv_lexer_next(&p->lx);
-        if (!is_private_ident_like_tok(p->lx.st.tok)) {
-          SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "private field name expected");
-          return mk(N_EMPTY);
-        }
-        ast_set_right(opt, mk_private_ident_from_tok(p));
-        p->lx.st.consumed = 1;
       } else {
-        ast_set_right(opt, parse_dot_property_name(p));
+        ast_set_right(opt, p->lx.st.tok == TOK_HASH ? parse_private_name(p) : parse_dot_property_name(p));
         if (!ast_right(opt)) return mk(N_EMPTY);
       }
       opt->src_off = n ? n->src_off : opt->src_off;
@@ -186,13 +179,6 @@ sv_ast_t *parse_unary(sv_parser_t *p) {
             (la == TOK_MINUS) ? TOK_UMINUS : la;
     ast_set_right(n, parse_unary(p));
     n->src_end = ast_right(n) ? ast_right(n)->src_end : n->src_end;
-    if (sv_lexer_next(&p->lx) == TOK_EXP) {
-      SV_MKERR_TYPED(
-        p->js, JS_ERR_SYNTAX,
-       "Unary operator used immediately before exponentiation expression. "
-       "Parenthesis must be used to disambiguate operator precedence");
-      return mk(N_EMPTY);
-    }
     return n;
   }
   if (la == TOK_POSTINC || la == TOK_POSTDEC) {
@@ -209,10 +195,38 @@ sv_ast_t *parse_unary(sv_parser_t *p) {
   if (la == TOK_THROW) {
     p->lx.st.consumed = 1;
     sv_ast_t *n = mk(N_THROW);
+    if (sv_reject_throw_newline(p)) return n;
     ast_set_right(n, parse_assign(p));
     return n;
   }
   return parse_postfix(p);
+}
+
+static inline bool is_logical_op(uint8_t op) {
+  return op == TOK_LAND || op == TOK_LOR;
+}
+
+static bool mixes_nullish(uint8_t op, const sv_ast_t *operand) {
+  if (operand->type != N_BINARY || (operand->flags & FN_PAREN)) return false;
+  return op == TOK_NULLISH ? is_logical_op(operand->op) : operand->op == TOK_NULLISH;
+}
+
+static bool is_bare_unary(const sv_ast_t *n) {
+  bool unary = n->type == N_UNARY || n->type == N_TYPEOF || n->type == N_VOID || n->type == N_DELETE || n->type == N_AWAIT;
+  return unary && !(n->flags & FN_PAREN);
+}
+
+static __attribute__((noinline)) bool reject_binary_operands(sv_parser_t *p, uint8_t op, const sv_ast_t *left, const sv_ast_t *right) {
+  const char *error = NULL;
+  if (op == TOK_EXP && is_bare_unary(left)) error =
+    "Unary operator used immediately before exponentiation expression. "
+    "Parenthesis must be used to disambiguate operator precedence";
+  else if ((op == TOK_NULLISH || is_logical_op(op)) && (mixes_nullish(op, left) || mixes_nullish(op, right))) error =
+    "Cannot mix '?\?' with '&&' or '||' without parentheses";
+  else if (right->type == N_IDENT && is_private_name_node(right)) error = "Unexpected private name";
+  if (!error) return false;
+  SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "%s", error);
+  return true;
 }
 
 static sv_ast_t *parse_binary(sv_parser_t *p, int min_prec) {
@@ -229,6 +243,8 @@ static sv_ast_t *parse_binary(sv_parser_t *p, int min_prec) {
     p->lx.st.consumed = 1;
     int next_prec = (op == TOK_EXP) ? prec : prec + 1;
     sv_ast_t *right = parse_binary(p, next_prec);
+    bool restricted = op == TOK_EXP || op == TOK_NULLISH || is_logical_op(op) || right->type == N_IDENT;
+    if (restricted && reject_binary_operands(p, op, left, right)) return mk(N_EMPTY);
     sv_ast_t *bin = mk(N_BINARY);
     bin->op = op;
     ast_set_left(bin, left);

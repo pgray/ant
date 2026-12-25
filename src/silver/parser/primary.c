@@ -218,10 +218,6 @@ sv_ast_t *parse_primary(sv_parser_t *p) {
       SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "Invalid destructuring assignment target");
       return mk(N_EMPTY);
     }
-    if (expr->type == N_IDENT && is_private_name_node(expr)) {
-      sv_parse_unexpected_token(p);
-      return mk(N_EMPTY);
-    }
     expr->flags |= FN_PAREN;
     if (expr->type != N_FUNC && expr->type != N_CLASS) expr->src_off = paren_off;
     if (expr->type != N_FUNC && expr->type != N_CLASS) expr->src_end = (uint32_t)(p->lx.st.toff + p->lx.st.tlen);
@@ -488,6 +484,10 @@ sv_ast_t *parse_primary(sv_parser_t *p) {
         expect(p, TOK_RPAREN);
         return n;
       }
+      if (meta && p->goal == SV_PARSE_EVAL) {
+        SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "Cannot use 'import.meta' outside a module");
+        return mk(N_EMPTY);
+      }
       if (!meta) {
         sv_parse_unexpected_token(p);
         return mk(N_EMPTY);
@@ -584,14 +584,12 @@ sv_ast_t *parse_primary(sv_parser_t *p) {
   }
 
   l_private_name: {
-    p->lx.st.consumed = 1;
-    sv_lexer_next(&p->lx);
-    if (!is_private_ident_like_tok(p->lx.st.tok)) {
-      SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "private field name expected");
+    sv_ast_t *n = parse_private_name(p);
+    if (!n) return mk(N_EMPTY);
+    if (sv_lexer_next(&p->lx) != TOK_IN || p->no_in) {
+      sv_parse_unexpected_token(p);
       return mk(N_EMPTY);
     }
-    sv_ast_t *n = mk_private_ident_from_tok(p);
-    p->lx.st.consumed = 1;
     return n;
   }
 }

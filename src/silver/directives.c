@@ -20,5 +20,6 @@ bool sv_ast_is_directive(
 }
 
 bool sv_ast_is_use_strict(ant_t *js, const sv_ast_t *node) {
-  return sv_ast_is_directive(js, node, "use strict", 10);
+  bool verbatim = node && !(node->flags & FN_PAREN) && node->src_end - node->src_off == sizeof("'use strict'") - 1;
+  return verbatim && sv_ast_is_directive(js, node, "use strict", 10);
 }

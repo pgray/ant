@@ -52,7 +52,7 @@ static bool simple_target_ok(sv_parser_t *p, const sv_ast_t *node, bool allow_ca
       if (ast_is_ident(ast_left(node), "import", 6) && !(ast_left(node)->flags & FN_PAREN)) return false;
       return target_chain_ok(node);
     case N_CALL:
-      return allow_call && !ast_is_ident(ast_left(node), "super", 5) && target_chain_ok(node);
+      return allow_call && !p->lx.strict && !ast_is_ident(ast_left(node), "super", 5) && target_chain_ok(node);
     default:
       return false;
   }
@@ -167,7 +167,8 @@ bool using_declaration_here(sv_parser_t *p, bool for_head) {
   p->lx.st.consumed = 1;
   uint8_t next = sv_lexer_next(&p->lx);
   
-  bool declares = !p->lx.st.had_newline && is_binding_ident_tok(next) && !(for_head && next == TOK_OF);
+  bool declares = !p->lx.st.had_newline && is_binding_ident_tok(next);
+  if (declares && for_head && next == TOK_OF) declares = sv_lexer_lookahead(&p->lx) == TOK_ASSIGN;
   sv_lexer_restore_state(&p->lx, &saved);
   
   return declares;
@@ -227,6 +228,7 @@ static sv_ast_t *parse_program(
   
   sv_parser_t *p = &parser;
   sv_lexer_init(&p->lx, js, code, clen, strict || goal == SV_PARSE_MODULE);
+  p->lx.module = goal == SV_PARSE_MODULE;
 
   sv_ast_t *program = mk(N_PROGRAM);
   sv_parse_stmt_list(p, ast_args_mut(program), false, true, true);
@@ -310,7 +312,7 @@ sv_ast_t *sv_parse_function_body(ant_t *js, const char *code, ant_offset_t clen,
 
 sv_ast_t *sv_parse_function_parts(ant_t *js, const sv_function_parts_t *parts) {
   sv_parser_t parser = {
-    .js = js, .goal = SV_PARSE_SCRIPT,
+    .js = js, .goal = SV_PARSE_EVAL,
     .in_async = parts->is_async, .in_generator = parts->is_generator,
     .no_yield = parts->is_generator, .function_depth = 1,
   };
@@ -334,6 +336,7 @@ sv_ast_t *sv_parse_function_parts(ant_t *js, const sv_function_parts_t *parts) {
   ast_body(fn)->src_off = (uint32_t)parts->body_off;
   ast_body(fn)->src_end = (uint32_t)parts->body_end;
   sv_parse_stmt_list(p, ast_args_mut(ast_body(fn)), false, true, false);
+  check_retroactive_strict(p, fn);
   if (Ant_Exception_Pending(js)) return NULL;
 
   finish_func(js, fn);

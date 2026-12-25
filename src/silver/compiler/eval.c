@@ -596,7 +596,7 @@ static bool compile_inline_literal_eval(sv_compiler_t *c, sv_ast_t *node) {
     return false;
   }
   
-  sv_ast_t *program = sv_parse(c->js, source, ast_len(arg), SV_PARSE_SCRIPT, c->is_strict);
+  sv_ast_t *program = sv_parse(c->js, source, ast_len(arg), SV_PARSE_EVAL, c->is_strict);
 
   if (!program) {
     parse_arena_rewind(c->js, mark);
@@ -895,7 +895,7 @@ void eval_source_visit(
   GC_ROOT_PIN(c->js, saved_exception);
   code_arena_mark_t mark = parse_arena_mark(c->js);
   
-  visit(data, sv_parse(c->js, ast_str(source) ? ast_str(source) : "", ast_len(source), SV_PARSE_SCRIPT, c->is_strict));
+  visit(data, sv_parse(c->js, ast_str(source) ? ast_str(source) : "", ast_len(source), SV_PARSE_EVAL, c->is_strict));
   
   parse_arena_rewind(c->js, mark);
   Ant_Exception_Set(c->js, saved_exception);

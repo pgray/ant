@@ -20,6 +20,7 @@ typedef struct {
   const char *code;
   ant_offset_t clen;
   bool strict;
+  bool module;
   bool peek_strict;
   sv_lexer_state_t st;
   sv_lexer_state_t peek;

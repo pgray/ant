@@ -467,7 +467,8 @@ static __attribute__((noinline)) js_eval_result_t js_eval_source_miss(
   code_arena_mark_t parse_mark = parse_arena_mark(js);
   sv_parse_goal_t goal =
     mode == SV_COMPILE_MODULE ? SV_PARSE_MODULE :
-    mode == SV_COMPILE_REPL ? SV_PARSE_REPL : SV_PARSE_SCRIPT;
+    mode == SV_COMPILE_REPL ? SV_PARSE_REPL :
+    sv_compile_mode_is_eval(mode) ? SV_PARSE_EVAL : SV_PARSE_SCRIPT;
   
   sv_ast_t *program = sv_parse(js, buf, (ant_offset_t)len, goal, strict);
 

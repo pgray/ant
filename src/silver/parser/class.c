@@ -71,13 +71,13 @@ static sv_ast_t *parse_class_strict(sv_parser_t *p, bool outer_strict) {
   sv_ast_t *cls = mk(N_CLASS);
 
   sv_lexer_next(&p->lx);
-  if (binding_ident_here(p) && !(p->lx.st.tlen == 7 && memcmp(tok_str(p), "extends", 7) == 0)) {
+  if (binding_ident_here(p)) {
     set_text_from_ident_tok(p, cls);
     if (sv_reject_binding_name(p, ast_str(cls), ast_len(cls))) return cls;
     p->lx.st.consumed = 1;
   }
 
-  if (sv_lexer_next(&p->lx) == TOK_IDENTIFIER && p->lx.st.tlen == 7 && memcmp(tok_str(p), "extends", 7) == 0) {
+  if (sv_lexer_next(&p->lx) == TOK_EXTENDS) {
     p->lx.st.consumed = 1;
     sv_ast_t *heritage = parse_lhs(p);
     bool unary = heritage->type == N_VOID || heritage->type == N_TYPEOF || heritage->type == N_DELETE ||
@@ -152,14 +152,8 @@ static sv_ast_t *parse_class_strict(sv_parser_t *p, bool outer_strict) {
       expect(p, TOK_RBRACKET);
       flags |= FN_COMPUTED;
     } else if (p->lx.st.tok == TOK_HASH) {
-      p->lx.st.consumed = 1;
-      sv_lexer_next(&p->lx);
-      if (!is_private_ident_like_tok(p->lx.st.tok)) {
-        SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "private field name expected");
-        return mk(N_EMPTY);
-      }
-      ast_set_left(method, mk_private_ident_from_tok(p));
-      p->lx.st.consumed = 1;
+      ast_set_left(method, parse_private_name(p));
+      if (!ast_left(method)) return mk(N_EMPTY);
     } else if (p->lx.st.tok == TOK_NUMBER) {
       p->lx.st.consumed = 1;
       ast_set_left(method, mk_num(p, Ant_Value_AsNumberUnchecked(p->lx.st.tval)));

@@ -92,6 +92,7 @@ typedef struct {
 } sv_tpl_cooked_t;
 
 void finish_func(ant_t *js, sv_ast_t *fn);
+void check_retroactive_strict(sv_parser_t *p, const sv_ast_t *fn);
 void sv_parse_stop(sv_parser_t *p);
 void consume_semicolon(sv_parser_t *p);
 
@@ -110,6 +111,7 @@ static inline void sv_parse_chain_end(sv_parser_t *p, uint32_t links) {
   if (__builtin_expect(links >= SV_PARSE_CHAIN_BLOCK, 0)) p->chain_links -= links & ~(SV_PARSE_CHAIN_BLOCK - 1);
 }
 bool arrow_param_is_name(const sv_ast_t *node);
+bool sv_reject_throw_newline(sv_parser_t *p);
 bool lookahead_crosses_line_terminator(sv_parser_t *p);
 bool using_declaration_here(sv_parser_t *p, bool for_head);
 bool validate_accessor_params(sv_parser_t *p, sv_ast_t *fn, uint32_t flags);
@@ -128,6 +130,7 @@ sv_ast_t *parse_func(sv_parser_t *p, bool is_async);
 sv_ast_t *parse_func_decl(sv_parser_t *p, bool is_async);
 sv_ast_t *parse_method_func(sv_parser_t *p, bool is_async, bool is_generator);
 sv_ast_t *parse_property_key(sv_parser_t *p, uint32_t *flags);
+sv_ast_t *parse_private_name(sv_parser_t *p);
 sv_ast_t *parse_yield(sv_parser_t *p);
 
 bool sv_binding_pattern_ok(sv_parser_t *p, const sv_ast_t *node, bool top);

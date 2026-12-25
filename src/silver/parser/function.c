@@ -109,9 +109,18 @@ static bool async_arrow_line_break(sv_parser_t *p) {
 }
 
 static bool async_params_mention_await(const sv_ast_t *node) {
-  if (!node || node->type == N_FUNC || node->type == N_CLASS) return false;
+  if (!node) return false;
   if (node->type == N_AWAIT) return true;
-  if (node->type == N_IDENT) return ast_str(node) && ast_len(node) == 5 && memcmp(ast_str(node), "await", 5) == 0;
+  if (node->type == N_IDENT) return ast_is_ident(node, "await", 5);
+  if (node->type == N_FUNC) {
+    for (int i = 0; (node->flags & FN_ARROW) && i < ast_argc(node); i++)
+      if (async_params_mention_await(ast_arg(node, i))) return true;
+    return false;
+  }
+  if (node->type == N_MEMBER || node->type == N_OPTIONAL) return
+    async_params_mention_await(ast_left(node)) || ((node->flags & 1) && async_params_mention_await(ast_right(node)));
+  if (node->type == N_PROPERTY || node->type == N_METHOD) return
+    ((node->flags & FN_COMPUTED) && async_params_mention_await(ast_left(node))) || async_params_mention_await(ast_right(node));
   const sv_ast_t *child;
   SV_AST_FOR_EACH_CHILD(node, child)
     if (async_params_mention_await(child)) return true;
@@ -173,7 +182,7 @@ sv_ast_t *try_parse_async_arrow(sv_parser_t *p) {
     sv_lexer_next(&p->lx); p->lx.st.consumed = 1;
     sv_ast_t *id = mk_ident_from_tok(p);
     if (sv_lexer_lookahead(&p->lx) == TOK_ARROW && !lookahead_crosses_line_terminator(p)) {
-      if (p->lx.st.tok == TOK_AWAIT) {
+      if (p->lx.st.tok == TOK_AWAIT || ast_is_ident(id, "await", 5)) {
         SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "Unexpected reserved word");
         return id;
       }
@@ -410,8 +419,7 @@ static bool body_has_use_strict(sv_parser_t *p, const sv_ast_t *body) {
   if (!body || body->type != N_BLOCK) return false;
   for (int i = 0; i < ast_argc(body); i++) {
     const sv_ast_t *stmt = ast_arg(body, i);
-    if (!stmt || stmt->type == N_EMPTY) continue;
-    if (stmt->type != N_STRING) return false;
+    if (!stmt || stmt->type != N_STRING) return false;
     if (sv_ast_is_use_strict(p->js, stmt)) return true;
   }
   return false;
@@ -427,10 +435,10 @@ static void check_retroactive_strict_slow(sv_parser_t *p, const sv_ast_t *fn) {
 static inline bool body_starts_with_string(const sv_ast_t *body) {
   if (!body || body->type != N_BLOCK || ast_argc(body) == 0) return false;
   const sv_ast_t *first = ast_arg(body, 0);
-  return first && (first->type == N_STRING || first->type == N_EMPTY);
+  return first && first->type == N_STRING;
 }
 
-static inline void check_retroactive_strict(sv_parser_t *p, const sv_ast_t *fn) {
+void check_retroactive_strict(sv_parser_t *p, const sv_ast_t *fn) {
   if (__builtin_expect(p->lx.strict || !body_starts_with_string(ast_body(fn)), 1)) return;
   check_retroactive_strict_slow(p, fn);
 }

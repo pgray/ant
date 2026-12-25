@@ -59,6 +59,13 @@ static sv_ast_t *wrap_if_function(sv_parser_t *p, sv_ast_t *branch) {
   return block;
 }
 
+bool sv_reject_throw_newline(sv_parser_t *p) {
+  sv_lexer_next(&p->lx);
+  if (!p->lx.st.had_newline) return false;
+  SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "Illegal newline after throw");
+  return true;
+}
+
 static bool prologue_has_legacy_escape(const sv_parser_t *p, const sv_ast_list_t *list) {
   for (int i = 0; i < list->count; i++) {
     const sv_ast_t *stmt = list->items[i];
@@ -97,7 +104,7 @@ void sv_parse_stmt_list(sv_parser_t *p, sv_ast_list_t *out, bool stop_at_rbrace,
     if (stmt) sv_ast_list_push(p->js, out, stmt);
     if (Ant_Exception_Pending(p->js)) break;
     if (!in_directive_prologue) continue;
-    if (!stmt || stmt->type == N_EMPTY) continue;
+    if (!stmt) continue;
     
     if (!sv_ast_can_be_expression_statement(stmt)) {
       in_directive_prologue = false;
@@ -111,6 +118,10 @@ void sv_parse_stmt_list(sv_parser_t *p, sv_ast_list_t *out, bool stop_at_rbrace,
       }
       strict_mode = true;
       p->lx.strict = true;
+      if (!p->lx.st.consumed && p->lx.st.tok == TOK_NUMBER) {
+        p->lx.st.pos = p->lx.st.toff;
+        p->lx.st.consumed = 1;
+      }
       continue;
     }
 
@@ -158,7 +169,13 @@ sv_ast_t *parse_var_decl(sv_parser_t *p, sv_var_kind_t kind, bool allow_uninit_c
     sv_lexer_next(&p->lx);
     sv_ast_t *decl = mk(N_VARDECL);
 
-    if (p->lx.st.tok == TOK_LBRACKET || p->lx.st.tok == TOK_LBRACE) {
+    bool pattern = p->lx.st.tok == TOK_LBRACKET || p->lx.st.tok == TOK_LBRACE;
+    if (pattern && (kind == SV_VAR_USING || kind == SV_VAR_AWAIT_USING)) {
+      sv_parse_unexpected_token(p);
+      return var;
+    }
+
+    if (pattern) {
       ast_set_left(decl, p->lx.st.tok == TOK_LBRACKET ? parse_with_in(p, parse_array) : parse_with_in(p, parse_object));
       if (sv_reject_binding_pattern(p, ast_left(decl))) return var;
     } else if (!binding_ident_here(p)) {
@@ -224,7 +241,7 @@ static sv_ast_t *parse_stmt(sv_parser_t *p) {
   };
 
   if (using_declaration_here(p, false)) {
-    if (module_item && p->goal == SV_PARSE_SCRIPT && !p->function_depth) {
+    if (module_item && (p->goal == SV_PARSE_SCRIPT || p->goal == SV_PARSE_EVAL) && !p->function_depth) {
       SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "Using declarations are not allowed at the top level of a script");
       return mk(N_EMPTY);
     }
@@ -234,7 +251,7 @@ static sv_ast_t *parse_stmt(sv_parser_t *p) {
     return n;
   }
   
-  if (p->lx.st.tok == TOK_AWAIT) {
+  if (p->lx.st.tok == TOK_AWAIT && sv_await_reserved(p)) {
     sv_lexer_state_t saved;
     sv_lexer_save_state(&p->lx, &saved);
     p->lx.st.consumed = 1;
@@ -292,22 +309,22 @@ static sv_ast_t *parse_stmt(sv_parser_t *p) {
     expect(p, TOK_RPAREN);
     ast_set_left(n, parse_body_stmt(p));
     if (!check_if_branch(p, ast_left(n))) return n;
+    ast_set_left(n, wrap_if_function(p, ast_left(n)));
     if (sv_lexer_next(&p->lx) == TOK_ELSE) {
       p->lx.st.consumed = 1;
       ast_set_right(n, parse_body_stmt(p));
       if (!check_if_branch(p, ast_right(n))) return n;
+      ast_set_right(n, wrap_if_function(p, ast_right(n)));
     }
     return n;
   }
 
   l_while: {
     p->lx.st.consumed = 1;
-    ast_set_left(n, wrap_if_function(p, ast_left(n)));
     sv_ast_t *n = mk(N_WHILE);
     expect(p, TOK_LPAREN);
     ast_set_cond(n, parse_expr(p));
     expect(p, TOK_RPAREN);
-      ast_set_right(n, wrap_if_function(p, ast_right(n)));
     ast_set_body(n, parse_body_stmt(p));
     check_loop_body(p, ast_body(n));
     return n;
@@ -337,12 +354,12 @@ static sv_ast_t *parse_stmt(sv_parser_t *p) {
     sv_ast_t *init_node = NULL;
 
     sv_lexer_next(&p->lx);
-    if (p->lx.st.tok == TOK_AWAIT) {
+    if (p->lx.st.tok == TOK_AWAIT && sv_await_reserved(p)) {
       sv_lexer_state_t saved;
       sv_lexer_save_state(&p->lx, &saved);
       p->lx.st.consumed = 1;
       sv_lexer_next(&p->lx);
-      if (!p->lx.st.had_newline && using_declaration_here(p, true)) {
+      if (!p->lx.st.had_newline && using_declaration_here(p, false)) {
         p->lx.st.consumed = 1;
         p->no_in = true;
         init_node = parse_var_decl(p, SV_VAR_AWAIT_USING, true);
@@ -456,6 +473,7 @@ static sv_ast_t *parse_stmt(sv_parser_t *p) {
   l_throw: {
     p->lx.st.consumed = 1;
     sv_ast_t *n = mk(N_THROW);
+    if (sv_reject_throw_newline(p)) return n;
     ast_set_right(n, parse_expr(p));
     consume_semicolon(p);
     return n;
@@ -514,13 +532,19 @@ static sv_ast_t *parse_stmt(sv_parser_t *p) {
     ast_set_cond(n, parse_expr(p));
     expect(p, TOK_RPAREN);
     expect(p, TOK_LBRACE);
+    bool has_default = false;
     while (sv_lexer_next(&p->lx) != TOK_RBRACE && p->lx.st.tok != TOK_EOF) {
       sv_ast_t *c = mk(N_CASE);
       if (p->lx.st.tok == TOK_CASE) {
         p->lx.st.consumed = 1;
         ast_set_left(c, parse_expr(p));
-      } else if (p->lx.st.tok == TOK_DEFAULT) {
-        p->lx.st.consumed = 1;
+      } else {
+        if (has_default && p->lx.st.tok == TOK_DEFAULT) {
+          SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "More than one default clause in switch statement");
+          return mk(N_EMPTY);
+        }
+        expect(p, TOK_DEFAULT);
+        has_default = true;
       }
       expect(p, TOK_COLON);
       while (sv_lexer_next(&p->lx) != TOK_CASE && p->lx.st.tok != TOK_DEFAULT &&

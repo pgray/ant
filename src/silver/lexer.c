@@ -19,6 +19,7 @@ void sv_lexer_init(sv_lexer_t *lx, ant_t *js, const char *code, ant_offset_t cle
   lx->code = code;
   lx->clen = clen;
   lx->strict = strict;
+  lx->module = false;
   lx->st.pos = 0;
   lx->st.toff = 0;
   lx->st.tlen = 0;
@@ -151,7 +152,7 @@ static int is_unicode_space(const unsigned char *p, ant_offset_t remaining, bool
 enum { C_0 = 0, C_SPC, C_NL, C_SL, C_HI };
 
 static const uint8_t cc[128] = {
-  0,0,0,0,0,0,0,0,0,C_SPC,C_NL,C_SPC,C_SPC,C_SPC,0,0,
+  0,0,0,0,0,0,0,0,0,C_SPC,C_NL,C_SPC,C_SPC,C_NL,0,0,
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
   C_SPC,0,0,0,0,0,0,0,0,0,0,0,0,0,0,C_SL,
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -161,23 +162,55 @@ static const uint8_t cc[128] = {
   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
-static inline bool html_close_comment_at_line_start(const char *code, const char *p) {
-  while (p > code) {
-    char c = p[-1];
-    if (c == '\n' || c == '\r') return true;
-    if (c != ' ' && c != '\t' && c != '\f' && c != '\v') return false;
-    p--;
-  }
-  return true;
+static inline size_t line_terminator_len(const char *p, const char *end) {
+  if (*p == '\n' || *p == '\r') return 1;
+  if ((unsigned char)*p != 0xE2 || end - p < 3) return 0;
+  return (unsigned char)p[1] == 0x80 && ((unsigned char)p[2] == 0xA8 || (unsigned char)p[2] == 0xA9) ? 3 : 0;
 }
 
-static inline const char *skip_html_line_comment(const char *p, const char *end, bool *saw_nl) {
-  while (p < end && *p != '\n') p++;
-  if (p < end) { *saw_nl = true; p++; }
+// returns the next line terminator, or `end`
+static const char *find_line_terminator(const char *p, const char *end) {
+  // printable ASCII, eight bytes at a time
+  const uint64_t ones = 0x0101010101010101ull;
+  for (uint64_t word; end - p >= 8; p += 8) {
+    memcpy(&word, p, sizeof(word));
+    if (((word - ones * ' ') | word) & (ones * 0x80)) break;
+  }
+
+  for (; p < end; p++) {
+    if ((unsigned char)*p >= ' ' && (unsigned char)*p != 0xE2) continue;
+    if (line_terminator_len(p, end)) break;
+  }
   return p;
 }
 
-static ant_offset_t sv_skiptonext(const char *code, ant_offset_t len, ant_offset_t n, bool *nl) {
+static const char *skip_line(const char *p, const char *end) {
+  p = find_line_terminator(p, end);
+  return p < end ? p + line_terminator_len(p, end) : p;
+}
+
+static __attribute__((noinline)) const char *skip_comment(const char *p, const char *end, bool *saw_nl) {
+  if (end - p < 2) return p;
+  if (p[1] == '/') {
+    *saw_nl = true;
+    return skip_line(p + 2, end);
+  }
+  if (p[1] != '*') return p;
+
+  const char *close = p + 2;
+  while ((close = memchr(close, '*', (size_t)(end - close))) && end - close >= 2 && close[1] != '/') close++;
+  if (!close || end - close < 2) return p;
+  if (!*saw_nl) *saw_nl = find_line_terminator(p + 2, close) < close;
+  return close + 2;
+}
+
+static __attribute__((noinline)) const char *skip_html_comment(const char *p, const char *end, bool line_start) {
+  if (end - p >= 4 && memcmp(p, "<!--", 4) == 0) return skip_line(p + 4, end);
+  if (line_start && end - p >= 3 && memcmp(p, "-->", 3) == 0) return skip_line(p + 3, end);
+  return p;
+}
+
+static ant_offset_t sv_skiptonext(const char *code, ant_offset_t len, ant_offset_t n, bool html_comments, bool *nl) {
   static const void *D[] = { &&L0, &&LS, &&LN, &&LSL, &&LH };
   bool saw_nl = false;
   unsigned char c;
@@ -186,8 +219,8 @@ static ant_offset_t sv_skiptonext(const char *code, ant_offset_t len, ant_offset
   const char *end = code + len;
 
   if (__builtin_expect(p == code && end - p >= 2 && p[0] == '#' && p[1] == '!', 0)) {
-    for (p += 2; p < end && *p != '\n'; p++);
-    if (p < end) { saw_nl = true; p++; }
+    p = skip_line(p + 2, end);
+    saw_nl = true;
   }
 
   if (__builtin_expect(p >= end, 0)) goto L0;
@@ -207,32 +240,14 @@ LN:
   c = (unsigned char)*p;
   goto *D[c & 0x80 ? C_HI : cc[c]];
 
-LSL:
-  if (p + 1 >= end) goto L0;
-  if (p[1] == '/') {
-    for (p += 2; p < end && *p != '\n'; p++);
-    if (p < end) { saw_nl = true; p++; }
-    if (__builtin_expect(p >= end, 0)) goto L0;
-    c = (unsigned char)*p;
-    goto *D[c & 0x80 ? C_HI : cc[c]];
-  }
-  
-  if (p[1] == '*') {
-    const char *q = p + 2;
-    for (; q + 1 < end; q++) {
-      if (*q == '*' && q[1] == '/') break;
-      if (*q == '\n') saw_nl = true;
-    }
-    
-    if (__builtin_expect(q + 1 >= end, 0)) goto L_done;
-    p = q + 2;
-    
-    if (__builtin_expect(p >= end, 0)) goto L0;
-    c = (unsigned char)*p;
-    
-    goto *D[c & 0x80 ? C_HI : cc[c]];
-  }
-  goto L0;
+LSL: {
+  const char *next = skip_comment(p, end, &saw_nl);
+  if (next == p) goto L_done;
+  p = next;
+  if (__builtin_expect(p >= end, 0)) goto L_done;
+  c = (unsigned char)*p;
+  goto *D[c & 0x80 ? C_HI : cc[c]];
+}
 
 LH: {
   bool lt;
@@ -247,17 +262,11 @@ LH: {
 }
 
 L0:
-  if (__builtin_expect(p + 3 < end && p[0] == '<' && p[1] == '!' && p[2] == '-' && p[3] == '-', 0)) {
-    p = skip_html_line_comment(p + 4, end, &saw_nl);
-    if (__builtin_expect(p >= end, 0)) goto L_done;
-    c = (unsigned char)*p;
-    goto *D[c & 0x80 ? C_HI : cc[c]];
-  }
-  if (__builtin_expect(
-    p + 2 < end && p[0] == '-' && p[1] == '-' && p[2] == '>' &&
-    html_close_comment_at_line_start(code, p), 0
-  )) {
-    p = skip_html_line_comment(p + 3, end, &saw_nl);
+  if (__builtin_expect(p + 2 < end && (*p == '<' || *p == '-') && html_comments, 0)) {
+    const char *next = skip_html_comment(p, end, saw_nl || n == 0 || code[n - 1] == '\n');
+    if (next == p) goto L_done;
+    saw_nl = true;
+    p = next;
     if (__builtin_expect(p >= end, 0)) goto L_done;
     c = (unsigned char)*p;
     goto *D[c & 0x80 ? C_HI : cc[c]];
@@ -331,6 +340,7 @@ uint8_t sv_parsekeyword(const char *buf, size_t len) {
       K("else", TOK_ELSE);
       K("enum", TOK_ENUM);
       K("export", TOK_EXPORT);
+      K("extends", TOK_EXTENDS);
       break;
     case 'f':
       K("for", TOK_FOR);
@@ -761,7 +771,8 @@ static inline ant_offset_t parse_hex(const char *buf, ant_offset_t maxlen, doubl
 }
 
 static inline bool number_literal_has_invalid_tail(const char *buf, ant_offset_t remaining, ant_offset_t toklen) {
-  return toklen < remaining && is_ident_continue((unsigned char)buf[toklen]);
+  if (toklen >= remaining || !is_ident_continue((unsigned char)buf[toklen])) return false;
+  return !is_unicode_space((const unsigned char *)&buf[toklen], remaining - toklen, NULL);
 }
 
 static bool numeric_separators_valid(const char *buf, ant_offset_t len) {
@@ -840,7 +851,8 @@ static inline uint8_t parse_number(sv_lexer_t *lx, const char *buf, ant_offset_t
     value = literal.value;
   }
   
-  if (__builtin_expect(!numeric_separators_valid(buf, numlen), 0)) {
+  bool missing_digits = numlen == 2 && ant_ascii_is_alpha(buf[1]);
+  if (__builtin_expect(missing_digits || !numeric_separators_valid(buf, numlen), 0)) {
     lx->st.tok = TOK_ERR;
     lx->st.tlen = numlen;
     return TOK_ERR;
@@ -918,12 +930,6 @@ static inline ant_offset_t skip_string_literal(const char *buf, ant_offset_t rem
     if (buf[i] == quote) { return i + 1; } i++;
   }
   return rem;
-}
-
-static inline ant_offset_t skip_line_comment(const char *buf, ant_offset_t rem, ant_offset_t start) {
-  ant_offset_t i = start + 2;
-  while (i < rem && buf[i] != '\n') i++;
-  return i;
 }
 
 static inline ant_offset_t skip_block_comment(const char *buf, ant_offset_t rem, ant_offset_t start) {
@@ -1092,7 +1098,10 @@ static ant_offset_t skip_template_literal(sv_lexer_t *lx, const char *buf, ant_o
     }
 
     if (c == '/' && i + 1 < rem) {
-      if (buf[i + 1] == '/') { i = skip_line_comment(buf, rem, i); continue; }
+      if (buf[i + 1] == '/') {
+        i = (ant_offset_t)(skip_line(buf + i + 2, buf + rem) - buf);
+        continue;
+      }
       if (buf[i + 1] == '*') { i = skip_block_comment(buf, rem, i); continue; }
       if (can_start_regex) {
         i = skip_regex_literal(buf, rem, i);
@@ -1263,7 +1272,8 @@ static inline uint8_t parse_operator(sv_lexer_t *lx, const char *buf, ant_offset
     if (MATCH3('.','.', '.')) { lx->st.tok = TOK_REST; lx->st.tlen = 3; }
     else if (rem > 1 && IS_DIGIT(buf[1])) {
       decimal_literal_t literal = parse_decimal_literal(buf, rem);
-      if (!literal.ok || number_literal_has_invalid_tail(buf, rem, literal.len)) {
+      bool valid = literal.ok && numeric_separators_valid(buf, literal.len);
+      if (!valid || number_literal_has_invalid_tail(buf, rem, literal.len)) {
         lx->st.tok = TOK_ERR;
         lx->st.tlen = literal.len;
       } else {
@@ -1298,7 +1308,7 @@ static uint8_t sv_next_raw(sv_lexer_t *lx) {
   lx->st.consumed = 0;
   lx->st.escaped = false;
   lx->st.tok = TOK_ERR;
-  lx->st.toff = lx->st.pos = sv_skiptonext(lx->code, lx->clen, lx->st.pos, &lx->st.had_newline);
+  lx->st.toff = lx->st.pos = sv_skiptonext(lx->code, lx->clen, lx->st.pos, !lx->module, &lx->st.had_newline);
   lx->st.tlen = 0;
 
   if (unlikely(lx->st.toff >= lx->clen)) {

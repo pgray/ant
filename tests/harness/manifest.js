@@ -880,6 +880,8 @@ export function targets() {
     'test_typedarray_in.cjs',
     'test_syntax_contextual_keywords.cjs',
     'test_typedarray_index_jit.cjs',
+    'test_syntax_early_errors.cjs',
+    'test_syntax_lexical_grammar.cjs',
     'test_typedarray_join_separator.cjs',
     'test_try_requires_handler.cjs',
     'test_typedarray_length_jit.cjs',
