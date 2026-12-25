@@ -574,6 +574,7 @@ export function targets() {
     'test_inspector_close_frames.cjs',
     'test_inspector_host_header.cjs',
     'test_for_in_proxy_traps.cjs',
+    'test_formdata_multipart_escaping.cjs',
     'test_lock_error_boundaries.cjs',
     'test_login_token_mode.cjs',
     'test_legacy_accessors.js',

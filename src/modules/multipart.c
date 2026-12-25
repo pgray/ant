@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <uv.h>
 
 #include "ant.h"
 #include "errors.h"
@@ -34,7 +35,7 @@ static bool ct_is_type(const char *ct, const char *type) {
   return *ct == '\0' || *ct == ';' || *ct == ' ' || *ct == '\t';
 }
 
-static const char *ct_find_next_param(const char *p) {
+static const char *ct_find_next_param(const char *p, bool escapes) {
 scan:
   if (*p == '\0') return NULL;
   if (*p == ';') return p;
@@ -46,7 +47,7 @@ scan:
 quoted:
   p++;
   if (*p == '\0') return NULL;
-  if (*p == '\\') goto escaped;
+  if (escapes && *p == '\\') goto escaped;
   if (*p == '"') {
     p++;
     goto scan;
@@ -60,7 +61,7 @@ escaped:
   goto quoted;
 }
 
-static char *ct_get_param_dup(const char *ct, const char *name) {
+static char *ct_get_param_dup(const char *ct, const char *name, bool escapes) {
   const char *p = NULL;
   const char *param_name = NULL;
   const char *param_name_end = NULL;
@@ -122,7 +123,7 @@ unquoted:
 quoted:
   if (*p == '\0') goto fail;
   if (*p == '"') goto done;
-  if (*p == '\\') goto quoted_escape;
+  if (escapes && *p == '\\') goto quoted_escape;
   ch = *p++;
   goto append;
 
@@ -156,7 +157,7 @@ done:
   return buf;
 
 skip_param:
-  p = ct_find_next_param(p);
+  p = ct_find_next_param(p, escapes);
   goto next_param;
 
 fail:
@@ -255,6 +256,26 @@ static void multipart_part_info_clear(multipart_part_info_t *info) {
   info->content_type = NULL;
 }
 
+// form-data names are quoted without backslash escapes: only LF, CR and '"' are percent-encoded
+static char *multipart_disposition_param(const char *value, const char *name) {
+  char *param = ct_get_param_dup(value, name, false);
+  char *out = param;
+
+  for (const char *p = param; p && *p; out++) {
+    if (strncasecmp(p, "%0a", 3) == 0) *out = '\n';
+    else if (strncasecmp(p, "%0d", 3) == 0) *out = '\r';
+    else if (strncmp(p, "%22", 3) == 0) *out = '"';
+    else {
+      *out = *p++;
+      continue;
+    }
+    p += 3;
+  }
+
+  if (out) *out = '\0';
+  return param;
+}
+
 static bool multipart_parse_headers(
   ant_t *js, char *headers, multipart_part_info_t *info, ant_value_t *err_out
 ) {
@@ -277,8 +298,8 @@ static bool multipart_parse_headers(
       free(info->name);
       free(info->filename);
       
-      info->name = ct_get_param_dup(value, "name");
-      info->filename = ct_get_param_dup(value, "filename");
+      info->name = multipart_disposition_param(value, "name");
+      info->filename = multipart_disposition_param(value, "filename");
       
       continue;
     }
@@ -351,7 +372,7 @@ static ant_value_t parse_formdata_multipart(
   size_t delim_len = 0;
 
   if (!data || size == 0) return multipart_invalid(js);
-  boundary = ct_get_param_dup(body_type, "boundary");
+  boundary = ct_get_param_dup(body_type, "boundary", true);
   defer free(boundary);
   if (!boundary || boundary[0] == '\0') return multipart_invalid(js);
 
@@ -464,17 +485,32 @@ static bool mp_append_str(mp_buf_t *b, const char *s) {
   return mp_append(b, s, strlen(s));
 }
 
-static bool mp_append_quoted(mp_buf_t *b, const char *s) {
-  const char *p = s ? s : "";
-  if (!mp_append_str(b, "\"")) return false;
-  
-  while (*p) {
-    if (*p == '"' || *p == '\\') if (!mp_append(b, "\\", 1)) return false;
-    if (!mp_append(b, p, 1)) return false;
-    p++;
+// an entry's name has its newlines normalized to CRLF, a filename keeps them as they are
+static bool mp_append_quoted(mp_buf_t *b, const char *s, bool normalize) {
+  if (!mp_append(b, "\"", 1)) return false;
+
+  for (;; s++) {
+    size_t run = strcspn(s, "\r\n\"");
+    if (!mp_append(b, s, run)) return false;
+    s += run;
+
+    const char *escape = *s == '"' ? "%22" : normalize ? "%0D%0A" : *s == '\r' ? "%0D" : "%0A";
+    if (!*s) return mp_append(b, "\"", 1);
+    if (!mp_append_str(b, escape)) return false;
+    if (normalize && s[0] == '\r' && s[1] == '\n') s++;
   }
-  
-  return mp_append_str(b, "\"");
+}
+
+static bool mp_append_value(mp_buf_t *b, const char *s) {
+  for (;; s++) {
+    size_t run = strcspn(s, "\r\n");
+    if (!mp_append(b, s, run)) return false;
+    s += run;
+
+    if (!*s) return true;
+    if (!mp_append(b, "\r\n", 2)) return false;
+    if (s[0] == '\r' && s[1] == '\n') s++;
+  }
 }
 
 static bool mp_append_boundary(mp_buf_t *b, const char *boundary, bool closing) {
@@ -484,13 +520,11 @@ static bool mp_append_boundary(mp_buf_t *b, const char *boundary, bool closing) 
 }
 
 static bool mp_append_text_part(mp_buf_t *b, const fd_entry_t *e) {
-  const char *val = e->str_value ? e->str_value : "";
-
   if (!mp_append_str(b, "Content-Disposition: form-data; name=")) return false;
-  if (!mp_append_quoted(b, e->name ? e->name : "")) return false;
+  if (!mp_append_quoted(b, e->name ? e->name : "", true)) return false;
   if (!mp_append_str(b, "\r\n\r\n")) return false;
   
-  return mp_append_str(b, val);
+  return mp_append_value(b, e->str_value ? e->str_value : "");
 }
 
 static bool mp_append_file_part(ant_t *js, mp_buf_t *b, ant_value_t values_arr, const fd_entry_t *e) {
@@ -503,9 +537,9 @@ static bool mp_append_file_part(ant_t *js, mp_buf_t *b, ant_value_t values_arr, 
     : "application/octet-stream";
   
   if (!mp_append_str(b, "Content-Disposition: form-data; name=")) return false;
-  if (!mp_append_quoted(b, e->name ? e->name : "")) return false;
+  if (!mp_append_quoted(b, e->name ? e->name : "", true)) return false;
   if (!mp_append_str(b, "; filename=")) return false;
-  if (!mp_append_quoted(b, filename)) return false;
+  if (!mp_append_quoted(b, filename, false)) return false;
   if (!mp_append_str(b, "\r\nContent-Type: ")) return false;
   if (!mp_append_str(b, mime)) return false;
   if (!mp_append_str(b, "\r\n\r\n")) return false;
@@ -518,16 +552,18 @@ uint8_t *formdata_serialize_multipart(
   ant_t *js, ant_value_t fd, size_t *out_size, char **out_boundary
 ) {
   ant_value_t values_arr = js_get_slot(fd, SLOT_ENTRIES);
-  char boundary[49];
+  static const char prefix[] = "----AntFormBoundary";
+  uint8_t nonce[16];
+  char boundary[sizeof(prefix) + 2 * sizeof(nonce)];
   
   mp_buf_t b = {NULL, 0, 0};
   fd_data_t *d = formdata_get_data(fd);
   if (!d) return NULL;
 
-  snprintf(
-    boundary, sizeof(boundary),
-    "----AntFormBoundary%08x%08x", (unsigned)rand(), (unsigned)rand()
-  );
+  if (uv_random(NULL, NULL, nonce, sizeof(nonce), 0, NULL) != 0) return NULL;
+  memcpy(boundary, prefix, sizeof(prefix));
+  for (size_t i = 0; i < sizeof(nonce); i++)
+    snprintf(boundary + sizeof(prefix) - 1 + 2 * i, 3, "%02x", nonce[i]);
 
   if (d->count == 0) {
     uint8_t *empty = malloc(1);
