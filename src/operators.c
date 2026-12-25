@@ -247,7 +247,8 @@ ant_value_t ordinary_has_instance(ant_t *js, ant_value_t l, ant_value_t r) {
     return Ant_Value_False;
   
   ant_prop_loc_t proto_off = lkp_interned(js_func_obj(r), js->intern.prototype);
-  ant_value_t ctor_proto = proto_off.obj ? js_prop_load(proto_off) : js_get(js, r, "prototype");
+  ant_value_t ctor_proto = proto_off.obj ? js_prop_load(proto_off) : Ant_Value_Undefined;
+  if (vtype(ctor_proto) == kTypeUndefined) ctor_proto = js_get(js, r, "prototype");
   if (is_err(ctor_proto)) return ctor_proto;
   
   uint8_t pt = vtype(ctor_proto);

@@ -977,7 +977,7 @@ static ant_value_t reflect_define_property(ant_t *js, ant_value_t obj, ant_value
   return result;
 }
 
-ant_value_t js_define_data_property_or_throw(ant_t *js, ant_value_t obj, ant_value_t prop, ant_value_t value, uint8_t attrs) {
+static define_desc_raw_t define_desc_data(ant_value_t value, uint8_t attrs) {
   define_desc_raw_t raw = {0};
   
   raw.has[DESC_VALUE] = raw.has[DESC_WRITABLE] = raw.has[DESC_ENUMERABLE] = raw.has[DESC_CONFIGURABLE] = true;
@@ -987,7 +987,17 @@ ant_value_t js_define_data_property_or_throw(ant_t *js, ant_value_t obj, ant_val
   raw.val[DESC_ENUMERABLE] = Ant_Value_FromBool((attrs & ANT_PROP_ATTR_ENUMERABLE) != 0);
   raw.val[DESC_CONFIGURABLE] = Ant_Value_FromBool((attrs & ANT_PROP_ATTR_CONFIGURABLE) != 0);
   
+  return raw;
+}
+
+ant_value_t js_define_data_property_or_throw(ant_t *js, ant_value_t obj, ant_value_t prop, ant_value_t value, uint8_t attrs) {
+  define_desc_raw_t raw = define_desc_data(value, attrs);
   return object_define_property_reporting(js, obj, prop, Ant_Value_Undefined, &raw, NULL);
+}
+
+ant_value_t js_create_data_property(ant_t *js, ant_value_t obj, ant_value_t prop, ant_value_t value) {
+  define_desc_raw_t raw = define_desc_data(value, ANT_PROP_ATTR_DEFAULT);
+  return reflect_define_property_raw(js, obj, prop, &raw);
 }
 
 ant_value_t js_create_data_property_or_throw(ant_t *js, ant_value_t obj, ant_value_t prop, ant_value_t value) {
@@ -1079,16 +1089,6 @@ static ant_value_t object_define_properties_from_data(ant_t *js, ant_value_t obj
   return result;
 }
 
-static ant_value_t object_define_properties_get(ant_t *js, ant_value_t source, bool proxied, ant_value_t key) {
-  if (proxied) return proxy_get_val(js, source, key);
-  if (vtype(key) == kTypeSymbol) return js_get_sym(js, source, key);
-  
-  ant_offset_t key_len = 0;
-  ant_offset_t key_off = vstr(js, key, &key_len);
-  
-  return js_getprop_fallback_len(js, source, (const char *)(uintptr_t)key_off, (size_t)key_len);
-}
-
 ant_value_t object_define_properties(ant_t *js, ant_value_t obj, ant_value_t props) {
   uint8_t pt = vtype(props);
   if (pt == kTypeUndefined || pt == kTypeNull)
@@ -1108,33 +1108,34 @@ ant_value_t object_define_properties(ant_t *js, ant_value_t obj, ant_value_t pro
   ant_value_t result = object_define_properties_from_data(js, obj, props, &handled);
   if (handled) return result;
 
-  ant_value_t source = js_as_obj(props);
-  bool proxied = is_proxy(source);
+  ant_value_t own = js_own_property_keys(js, props, true, false);
+  GC_ROOT_PIN(js, own);
+  if (is_err(own)) return own;
   
-  ant_value_t keys = proxied ? proxy_enum(js, source, OBJ_ENUM_KEYS) : js_own_property_keys(js, props, true, true);
+  ant_value_t keys = Ant_Array_Create(js);
   GC_ROOT_PIN(js, keys);
-  
-  ant_value_t descriptors = is_err(keys) ? keys : Ant_Array_Create(js);
+  ant_value_t descriptors = Ant_Array_Create(js);
   GC_ROOT_PIN(js, descriptors);
-  
-  if (is_err(descriptors)) return descriptors;
 
-  ant_offset_t key_count = js_arr_len(js, keys);
-  for (ant_offset_t i = 0; i < key_count; i++) {
-    ant_value_t desc = object_define_properties_get(js, source, proxied, js_arr_get(js, keys, i));
+  ant_offset_t own_count = js_arr_len(js, own);
+  for (ant_offset_t i = 0; i < own_count; i++) {
+    ant_value_t key = js_arr_get(js, own, i);
+    ant_value_t enumerable = Ant_Object_PropertyIsEnumerable(js, props, key);
+    if (is_err(enumerable)) return enumerable;
+    if (enumerable != Ant_Value_True) continue;
+    
+    ant_value_t desc = js_get_key(js, props, key);
     if (vtype(desc) == kTypeBuiltin) desc = js_cfunc_promote(js, desc);
-    if (!is_err(desc) && !is_object_type(desc))
-      desc = descriptor_value_error(js, "Property description must be an object: ", desc);
+    if (!is_err(desc)) desc = is_object_type(desc)
+      ? define_desc_snapshot(js, desc)
+      : descriptor_value_error(js, "Property description must be an object: ", desc);
     if (is_err(desc)) return desc;
+    
+    js_arr_push(js, keys, key);
     js_arr_push(js, descriptors, desc);
   }
 
-  for (ant_offset_t i = 0; i < key_count; i++) {
-    ant_value_t desc = define_desc_snapshot(js, js_arr_get(js, descriptors, i));
-    if (is_err(desc)) return desc;
-    arr_set(js, descriptors, i, desc);
-  }
-
+  ant_offset_t key_count = js_arr_len(js, keys);
   for (ant_offset_t i = 0; i < key_count; i++) {
     result = object_define_property(js, obj, js_arr_get(js, keys, i), js_arr_get(js, descriptors, i));
     if (is_err(result)) return result;
@@ -1208,4 +1209,23 @@ ant_value_t js_from_accessor_descriptor(ant_t *js, ant_value_t getter, ant_value
 ant_value_t js_get_own_property_descriptor(ant_t *js, ant_value_t obj, ant_value_t key) {
   ant_value_t args[2] = { obj, key };
   return builtin_object_getOwnPropertyDescriptor(js, args, 2, Ant_Value_Undefined, Ant_Value_Undefined, Ant_Value_Undefined);
+}
+
+// SetterThatIgnoresPrototypeProperties
+ant_value_t js_set_ignoring_prototype(ant_t *js, ant_value_t obj, ant_value_t home, ant_value_t key, ant_value_t value) {
+  if (!is_object_type(obj) && vtype(obj) != kTypeBuiltin) return js_mkerr_typed(js, JS_ERR_TYPE, "setter called on non-object");
+  if (js_as_obj(obj) == js_as_obj(home)) return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot assign to this property of a built-in prototype");
+
+  GC_ROOT_SCOPE(root_mark, js);
+  GC_ROOT_PIN(js, obj);
+  GC_ROOT_PIN(js, key);
+  GC_ROOT_PIN(js, value);
+
+  ant_value_t desc = js_get_own_property_descriptor(js, obj, key);
+  if (is_err(desc)) return desc;
+  
+  ant_value_t status = vtype(desc) == kTypeUndefined
+    ? js_create_data_property_or_throw(js, obj, key, value)
+    : js_setprop_throw(js, obj, key, false, 0, value);
+  return is_err(status) ? status : Ant_Value_Undefined;
 }

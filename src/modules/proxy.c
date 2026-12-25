@@ -242,18 +242,13 @@ ant_value_t proxy_own_keys_raw(ant_t *js, ant_value_t obj) {
   ant_value_t result = proxy_call_trap(js, data, trap, trap_args, 1);
   if (is_err(result)) return result;
   GC_ROOT_PIN(js, result);
-  if (vtype(result) != kTypeArray) {
-    result = proxy_list_from_array_like(js, result);
-    if (is_err(result)) return result;
-    GC_ROOT_PIN(js, result);
-  }
+  result = proxy_list_from_array_like(js, result);
+  if (is_err(result)) return result;
+  GC_ROOT_PIN(js, result);
 
   ant_offset_t len = get_array_length(js, result);
   for (ant_offset_t i = 0; i < len; i++) {
     ant_value_t ki = arr_get(js, result, i);
-    if (vtype(ki) != kTypeString && vtype(ki) != kTypeSymbol) {
-      return js_mkerr_typed(js, JS_ERR_TYPE, "ownKeys trap result must contain only strings or symbols");
-    }
     for (ant_offset_t j = 0; j < i; j++) {
       ant_value_t kj = arr_get(js, result, j);
       if (vtype(ki) != vtype(kj)) continue;
@@ -900,7 +895,7 @@ static ant_value_t proxy_get_from_target(ant_t *js, ant_value_t target, const ch
   memcpy(key_cstr, key, key_len);
   key_cstr[key_len] = '\0';
 
-  ant_value_t result = js_getprop_super(js, target, receiver, key_cstr);
+  ant_value_t result = js_getprop_super(js, target, receiver, key_cstr, key_len);
   if (key_cstr != key_buf) free(key_cstr);
   return result;
 }
@@ -1347,7 +1342,7 @@ ant_value_t proxy_get_prototype_of(ant_t *js, ant_value_t proxy) {
     if (extensible != Ant_Value_True) {
       ant_value_t target_proto = is_proxy(target) ? proxy_get_prototype_of(js, target) : get_proto(js, target);
       if (is_err(target_proto)) return target_proto;
-      if (!same_object_identity(result, target_proto))
+      if (result != target_proto && !same_object_identity(result, target_proto))
         return proxy_trap_error(js, "getPrototypeOf", "trap returned incompatible prototype for non-extensible target");
     }
     return result;
@@ -1376,7 +1371,7 @@ ant_value_t proxy_set_prototype_of_trapped(ant_t *js, ant_value_t proxy, ant_val
     if (extensible != Ant_Value_True) {
       ant_value_t current = is_proxy(target) ? proxy_get_prototype_of(js, target) : get_proto(js, target);
       if (is_err(current)) return current;
-      if (!same_object_identity(current, proto))
+      if (current != proto && !same_object_identity(current, proto))
         return proxy_trap_error(js, "setPrototypeOf", "trap returned truthy for incompatible prototype on non-extensible target");
     }
     return Ant_Value_FromBool(js_truthy(js, result));
@@ -1933,6 +1928,8 @@ static ant_value_t builtin_Proxy_revocable(ant_params_t) {
   ant_value_t revoke_obj = mkobj(js, 0);
   js_set_slot(revoke_obj, SLOT_CFUNC, Ant_Function_Create(proxy_revoke_fn));
   js_set_slot(revoke_obj, SLOT_PROXY_REF, proxy);
+  js_define_function_length(js, revoke_obj, 0);
+  js_set_function_name(js, revoke_obj, "", 0);
   
   ant_value_t revoke_func = js_obj_to_func(js, revoke_obj);
   ant_value_t result = Ant_Object_Create(js);
@@ -1946,7 +1943,7 @@ static ant_value_t builtin_Proxy_revocable(ant_params_t) {
 void js_proxy_init_constructor(ant_t *js, ant_value_t proxy_ctor_obj) {
   js_set_slot(proxy_ctor_obj, SLOT_CFUNC, Ant_Function_Create(builtin_Proxy));
   js_define_function_length(js, proxy_ctor_obj, 2);
+  js_set_function_name(js, proxy_ctor_obj, "Proxy", sizeof("Proxy") - 1);
   js_mark_constructor(proxy_ctor_obj, true);
   defmethod(js, proxy_ctor_obj, "revocable", 9, Ant_Function_CreateWithArity(builtin_Proxy_revocable, 2));
-  js_set_function_name(js, proxy_ctor_obj, "Proxy", sizeof("Proxy") - 1);
 }

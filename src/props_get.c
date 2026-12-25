@@ -567,10 +567,10 @@ ant_value_t js_getprop_fallback(ant_t *js, ant_value_t obj, const char *name) {
 }
 
 // TODO: cleanup
-ant_value_t js_getprop_super(ant_t *js, ant_value_t super_obj, ant_value_t receiver, const char *name) {
+ant_value_t js_getprop_super(ant_t *js, ant_value_t super_obj, ant_value_t receiver, const char *name, size_t key_len) {
   if (!name) return Ant_Value_Undefined;
 
-  if (vtype(super_obj) == kTypeArray && (is_length_key(name, strlen(name)) || (name[0] >= '0' && name[0] <= '9'))) {
+  if (vtype(super_obj) == kTypeArray && (is_length_key(name, key_len) || (name[0] >= '0' && name[0] <= '9'))) {
     ant_value_t own_value;
     if (js_try_get(js, super_obj, name, &own_value)) return own_value;
   }
@@ -578,7 +578,6 @@ ant_value_t js_getprop_super(ant_t *js, ant_value_t super_obj, ant_value_t recei
   if (vtype(super_obj) == kTypeFunction) super_obj = js_func_obj(super_obj);
   if (!is_object_type(super_obj)) return Ant_Value_Undefined;
 
-  size_t key_len = strlen(name);
   if (is_proxy(super_obj)) return proxy_get_with_receiver(js, super_obj, name, key_len, receiver);
   
   const char *key_intern = intern_string(js, name, key_len);

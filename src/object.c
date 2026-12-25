@@ -711,6 +711,7 @@ ant_proto_set_t Ant_Object_TrySetPrototype(ant_t *js, ant_value_t obj, ant_value
 
   if (is_object_type(proto) && proto_set_would_cycle(js, obj, ptr, proto)) return ANT_PROTO_SET_CYCLE;
   if (__builtin_expect(!ptr->flags.extensible, 0) && js_get_proto(js, obj) != proto) return ANT_PROTO_SET_NOT_EXTENSIBLE;
+  if (__builtin_expect(ptr == js_obj_ptr(js->sym.object_proto), 0) && js_get_proto(js, obj) != proto) return ANT_PROTO_SET_IMMUTABLE;
 
   js_set_proto(js, obj, proto);
   gc_write_barrier(js, ptr, proto);

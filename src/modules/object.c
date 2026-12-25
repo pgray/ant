@@ -43,8 +43,9 @@ ant_value_t builtin_Object(ant_params_t) {
 }
 
 static ant_value_t builtin_object_is(ant_params_t) {
-  if (nargs < 2) return Ant_Value_False;
-  return same_value_values(js, args[0], args[1]) ? Ant_Value_True : Ant_Value_False;
+  ant_value_t left = nargs > 0 ? args[0] : Ant_Value_Undefined;
+  ant_value_t right = nargs > 1 ? args[1] : Ant_Value_Undefined;
+  return Ant_Value_FromBool(same_value_values(js, left, right));
 }
 
 static ant_value_t object_nullish_error(ant_t *js) {
@@ -111,7 +112,7 @@ static ant_value_t builtin_object_getPrototypeOf(ant_params_t) {
   ant_value_t obj = args[0];
   uint8_t t = vtype(obj);
   
-  if (t == kTypeString || t == kTypeNumber || t == kTypeBool || t == kTypeBigInt)
+  if (t == kTypeString || t == kTypeNumber || t == kTypeBool || t == kTypeBigInt || t == kTypeSymbol)
     return js_primitive_prototype(js, t);
   if (t == kTypeBuiltin) return js_cfunc_demote_promoted(js, js_get_proto(js, obj));
   
@@ -125,6 +126,8 @@ static ant_value_t builtin_object_getPrototypeOf(ant_params_t) {
 
 static ant_value_t object_set_prototype_error(ant_t *js, ant_proto_set_t outcome) {
   if (outcome == ANT_PROTO_SET_CYCLE) return js_mkerr_typed(js, JS_ERR_TYPE, "Cyclic __proto__ value");
+  if (outcome == ANT_PROTO_SET_IMMUTABLE)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Immutable prototype object 'Object.prototype' cannot have their prototype set");
   return js_mkerr_typed(js, JS_ERR_TYPE, "#<Object> is not extensible");
 }
 
@@ -511,14 +514,19 @@ static ant_value_t builtin_object_defineProperties(ant_params_t) {
   return object_define_properties(js, obj, nargs >= 2 ? args[1] : Ant_Value_Undefined);
 }
 
+static ant_value_t object_mutable_target(ant_t *js, ant_value_t obj) {
+  return vtype(obj) == kTypeBuiltin ? js_cfunc_promote(js, obj) : obj;
+}
+
 static ant_value_t builtin_object_assign(ant_params_t) {
-  if (nargs == 0) return js_mkerr(js, "Object.assign requires at least 1 argument");
+  if (nargs == 0 || is_nullish(args[0])) return object_nullish_error(js);
   
-  ant_value_t target = args[0];
-  uint8_t t = vtype(target);
+  ant_value_t to = args[0];
+  if (is_boxable_primitive_type(vtype(to))) to = js_normalize_sloppy_this(js, to);
+  if (is_err(to)) return to;
   
-  if (is_nullish(target)) return js_mkerr(js, "Cannot convert undefined or null to object");
-  if (!((1u << t) & T_OBJECT_MASK)) target = Ant_Object_CreateBare(js);
+  ant_value_t target = object_mutable_target(js, to);
+  if (is_err(target)) return target;
   
   GC_ROOT_SCOPE(root_mark, js);
   GC_ROOT_PIN(js, target);
@@ -530,11 +538,7 @@ static ant_value_t builtin_object_assign(ant_params_t) {
   for (int i = 1; i < nargs && !is_err(result); i++)
     result = copy_data_props(js, as_obj, args[i], &cx);
   
-  return is_err(result) ? result : target;
-}
-
-static ant_value_t object_integrity_target(ant_t *js, ant_value_t obj) {
-  return vtype(obj) == kTypeBuiltin ? js_cfunc_promote(js, obj) : obj;
+  return is_err(result) ? result : to;
 }
 
 static __attribute__((noinline)) ant_value_t object_integrity_view(ant_t *js, ant_value_t obj) {
@@ -661,7 +665,7 @@ ant_value_t builtin_object_freeze(ant_params_t) {
   if (nargs == 0) return Ant_Value_Undefined;
   
   ant_value_t obj = args[0];
-  ant_value_t target = object_integrity_target(js, obj);
+  ant_value_t target = object_mutable_target(js, obj);
   
   if (is_err(target)) return target;
   uint8_t t = vtype(target);
@@ -709,7 +713,7 @@ ant_value_t builtin_object_seal(ant_params_t) {
   if (nargs == 0) return Ant_Value_Undefined;
   
   ant_value_t obj = args[0];
-  ant_value_t target = object_integrity_target(js, obj);
+  ant_value_t target = object_mutable_target(js, obj);
   if (is_err(target)) return target;
   uint8_t t = vtype(target);
   
@@ -756,14 +760,17 @@ static iter_action_t object_from_entries_iter_cb(ant_t *js, ant_value_t entry, v
   GC_ROOT_PIN(js, *result);
   GC_ROOT_PIN(js, entry);
 
-  if (vtype(entry) != kTypeArray && vtype(entry) != kTypeObject) {
-    *out = js_mkerr(js, "Object.fromEntries iterable values must be entry objects");
+  if (!is_object_type(entry) && vtype(entry) != kTypeBuiltin) {
+    *out = js_mkerr_typed(js, JS_ERR_TYPE, "Object.fromEntries iterable values must be entry objects");
     return ITER_ERROR;
   }
 
-  ant_value_t key = arr_get(js, entry, 0);
+  bool array = vtype(entry) == kTypeArray;
+  ant_value_t key = array ? arr_get(js, entry, 0) : js_get(js, entry, "0");
+  if (is_err(key)) { *out = key; return ITER_ERROR; }
   GC_ROOT_PIN(js, key);
-  ant_value_t val = arr_get(js, entry, 1);
+  ant_value_t val = array ? arr_get(js, entry, 1) : js_get(js, entry, "1");
+  if (is_err(val)) { *out = val; return ITER_ERROR; }
   GC_ROOT_PIN(js, val);
 
   char key_stack[128];
@@ -997,20 +1004,6 @@ ant_value_t builtin_object_getOwnPropertyDescriptor(ant_params_t) {
   return result;
 }
 
-static inline bool own_prop_names_is_dense_shadow(
-  ant_t *js, ant_value_t obj,
-  const char *key, ant_offset_t key_len
-) {
-  ant_offset_t doff = get_dense_buf(obj);
-  if (!doff) return false;
-  
-  ant_offset_t dense_len = dense_iterable_length(js, obj);
-  if (dense_len <= 0 || !is_array_index(key, key_len)) return false;
-  
-  unsigned long dense_idx = 0;
-  return parse_array_index(key, (size_t)key_len, dense_len, &dense_idx);
-}
-
 static ant_value_t builtin_object_getOwnPropertyNames(ant_params_t) {
   if (nargs == 0 || is_nullish(args[0])) return object_nullish_error(js);
   ant_value_t obj = js_object_view(args[0]);
@@ -1047,44 +1040,7 @@ static ant_value_t builtin_object_getOwnPropertyNames(ant_params_t) {
   }
   
   if (vtype(obj) != kTypeObject && vtype(obj) != kTypeArray && vtype(obj) != kTypeFunction) return Ant_Array_Create(js);
-  if (vtype(obj) == kTypeFunction) obj = js_func_obj(obj);
-  
-  ant_object_t *ptr = js_obj_ptr(obj);
-  if (!ptr || !ptr->shape) return Ant_Array_Create(js);
-  if (vtype(obj) != kTypeArray) return js_own_property_keys(js, obj, false, false);
-  bool is_arr_obj = (vtype(obj) == kTypeArray);
-  
-  ant_value_t arr = Ant_Array_Create(js);
-  ant_offset_t idx = 0;
-  
-  if (is_arr_obj) {
-  for (ant_offset_t i = 0;; i++) {
-    ant_offset_t doff = get_dense_buf(obj);
-    if (!doff) break;
-    
-    ant_offset_t dense_len = dense_iterable_length(js, obj);
-    if (i >= dense_len) break;
-
-    ant_value_t v = dense_get(doff, i);
-    if (is_empty_slot(v)) continue;
-    
-    char idxstr[16]; size_t idxlen = uint_to_str(idxstr, sizeof(idxstr), (unsigned)i);
-    arr_set_owned(js, arr, idx++, js_mkstr(js, idxstr, idxlen));
-  }}
-  
-  uint32_t count = ant_shape_count(ptr->shape);
-  for (uint32_t i = 0; i < count; i++) {
-    const ant_shape_prop_t *prop = ant_shape_prop_at(ptr->shape, i);
-    if (!prop || prop->type == ANT_SHAPE_KEY_SYMBOL) continue;
-    const char *key = prop->key.interned;
-    ant_offset_t klen = (ant_offset_t)intern_length(key);
-
-    if (is_arr_obj && own_prop_names_is_dense_shadow(js, obj, key, klen)) continue;
-    arr_set_owned(js, arr, idx++, js_mkstr(js, key, (size_t)klen));
-  }
-  
-  if (is_arr_obj && !ptr->flags.arguments_object) arr_set_owned(js, arr, idx++, js->length_str);
-  return mkval(kTypeArray, vdata(arr));
+  return js_own_property_keys(js, obj, false, false);
 }
 
 static ant_value_t proxy_own_symbols(ant_t *js, ant_value_t proxy) {
@@ -1246,7 +1202,7 @@ static ant_value_t builtin_object_preventExtensions(ant_params_t) {
   if (nargs == 0) return Ant_Value_Undefined;
   
   ant_value_t obj = args[0];
-  ant_value_t target = object_integrity_target(js, obj);
+  ant_value_t target = object_mutable_target(js, obj);
   
   if (is_err(target)) return target;
   uint8_t t = vtype(target);
@@ -1274,6 +1230,10 @@ static ant_value_t builtin_object_preventExtensions(ant_params_t) {
 static ant_value_t builtin_object_hasOwnProperty(ant_params_t) {
   ant_value_t obj = js_object_view(call_this);
   ant_value_t key = nargs >= 1 ? args[0] : Ant_Value_Undefined;
+  if (is_nullish(obj)) {
+    key = js_to_property_key(js, key);
+    if (is_err(key)) return key;
+  }
   return Ant_Object_HasOwn(js, obj, key);
 }
 
@@ -1297,8 +1257,6 @@ typedef enum {
   OBJECT_TAG_NUMBER,
   OBJECT_TAG_STRING,
   OBJECT_TAG_DATE,
-  OBJECT_TAG_BIGINT,
-  OBJECT_TAG_PROMISE,
   OBJECT_TAG_REGEXP,
   OBJECT_TAG_COUNT,
 } object_tag_t;
@@ -1322,8 +1280,6 @@ static const struct { const char *text; uint8_t len; } object_tag_texts[OBJECT_T
   [OBJECT_TAG_NUMBER]    = OBJECT_TAG_TEXT("Number"),
   [OBJECT_TAG_STRING]    = OBJECT_TAG_TEXT("String"),
   [OBJECT_TAG_DATE]      = OBJECT_TAG_TEXT("Date"),
-  [OBJECT_TAG_BIGINT]    = OBJECT_TAG_TEXT("BigInt"),
-  [OBJECT_TAG_PROMISE]   = OBJECT_TAG_TEXT("Promise"),
   [OBJECT_TAG_REGEXP]    = OBJECT_TAG_TEXT("RegExp"),
 };
 
@@ -1337,17 +1293,11 @@ static const uint8_t object_type_tags[kTypeSourceCode + 1] = {
   [kTypeFunction]  = OBJECT_TAG_FUNCTION,
   [kTypeBuiltin]   = OBJECT_TAG_FUNCTION,
   [kTypeError]     = OBJECT_TAG_ERROR,
-  [kTypeBigInt]    = OBJECT_TAG_BIGINT,
-  [kTypePromise]   = OBJECT_TAG_PROMISE,
+  [kTypeBigInt]    = OBJECT_TAG_OBJECT,
+  [kTypePromise]   = OBJECT_TAG_OBJECT,
 };
 
-static object_tag_t object_object_tag(ant_t *js, ant_value_t obj, ant_object_t *ptr, ant_value_t *err) {
-  if (ptr->flags.is_exotic && is_proxy(obj)) {
-    bool is_array = false;
-    *err = js_is_array_value_checked(js, obj, &is_array);
-    if (is_array) return OBJECT_TAG_ARRAY;
-  }
-  
+static object_tag_t object_object_tag(ant_value_t obj, ant_object_t *ptr) {
   if (is_callable(obj)) return OBJECT_TAG_FUNCTION;
   if (ptr->flags.regexp_brand) return OBJECT_TAG_REGEXP;
   if (ant_object_extra_count(ptr) == 0) return OBJECT_TAG_OBJECT;
@@ -1392,6 +1342,12 @@ static ant_value_t object_tag_string_for(ant_t *js, ant_value_t tag_val) {
 
 ant_value_t Ant_Object_ToStringTag(ant_t *js, ant_value_t obj) {
   uint8_t t = vtype(obj);
+  bool proxy_array = false;
+  
+  if (is_proxy(obj)) {
+    ant_value_t checked = js_is_array_value_checked(js, obj, &proxy_array);
+    if (is_err(checked)) return checked;
+  }
   
   if (!is_nullish(obj)) {
     ant_value_t tag_val = js_get_sym(js, obj, js->sym.toStringTag_sym);
@@ -1399,12 +1355,12 @@ ant_value_t Ant_Object_ToStringTag(ant_t *js, ant_value_t obj) {
     if (vtype(tag_val) == kTypeString) return object_tag_string_for(js, tag_val);
   }
   
-  ant_value_t err = Ant_Value_Undefined;
   object_tag_t tag = js_is_arguments(obj) ? OBJECT_TAG_ARGUMENTS
-    : t == kTypeObject ? object_object_tag(js, obj, js_obj_ptr(obj), &err)
+    : proxy_array ? OBJECT_TAG_ARRAY
+    : t == kTypeObject ? object_object_tag(obj, js_obj_ptr(obj))
     : t <= kTypeSourceCode ? (object_tag_t)object_type_tags[t] : OBJECT_TAG_OBJECT;
   
-  return is_err(err) ? err : object_tag_string(js, tag);
+  return object_tag_string(js, tag);
 }
 
 ant_value_t builtin_object_toString(ant_params_t) {

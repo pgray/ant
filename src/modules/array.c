@@ -1018,7 +1018,7 @@ static ant_value_t array_includes_get_index_value(
     if (arr_has(js, arr, idx)) return arr_get(js, arr, idx);
     if (!lkp_proto(js, arr, idxstr, idxlen).obj) return Ant_Value_Undefined;
     idxstr[idxlen] = '\0';
-    return js_getprop_super(js, get_proto(js, arr), arr, idxstr);
+    return js_getprop_super(js, get_proto(js, arr), arr, idxstr, strlen(idxstr));
   }
 
   return js_getprop_fallback_len(js, arr, idxstr, idxlen);
