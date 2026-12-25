@@ -1838,7 +1838,56 @@ static ant_value_t sqlite_named_index(ant_t *js, sqlite_stmt_t *st, const char *
   return Ant_Value_Undefined;
 }
 
+static ant_value_t sqlite_named_param(ant_t *js, sqlite_stmt_t *st, const char *key, size_t key_len, int *index) {
+  ant_value_t result = sqlite_named_index(js, st, key, key_len, index);
+  if (is_err(result) || *index != 0 || (st->flags & SQLITE_OPT_UNKNOWN_NAMED)) return result;
+  return sqlite_code_error(js, JS_ERR_GENERIC, "ERR_INVALID_STATE", "Unknown named parameter '%.*s'", (int)key_len, key);
+}
+
+static bool sqlite_params_are_plain(ant_value_t params) {
+  ant_object_t *obj = js_obj_ptr(js_as_obj(params));
+  if (!obj || !obj->shape || obj->flags.is_exotic) return false;
+
+  uint32_t count = ant_shape_count(obj->shape);
+  for (uint32_t i = 0; i < count; i++) {
+    const ant_shape_prop_t *prop = ant_shape_prop_at(obj->shape, i);
+    if (!prop || prop->type == ANT_SHAPE_KEY_DELETED) continue;
+    if (prop->has_getter || prop->has_setter || !(prop->attrs & ANT_PROP_ATTR_ENUMERABLE)) return false;
+  }
+  return true;
+}
+
+// Reading a parameter can run a getter or proxy trap, which may close the database.
+static ant_value_t sqlite_bind_named_observable(ant_t *js, sqlite_stmt_t *st, ant_value_t params) {
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t keys = js_own_property_keys(js, params, false, true);
+  if (is_err(keys)) return keys;
+  GC_ROOT_PIN(js, keys);
+
+  for (ant_offset_t i = 0; i < js_arr_len(js, keys); i++) {
+    ant_value_t name = js_arr_get(js, keys, i);
+    size_t key_len = 0;
+    const char *key = js_getstr(js, name, &key_len);
+
+    int index = 0;
+    ant_value_t result = sqlite_named_param(js, st, key, key_len, &index);
+    if (is_err(result)) return result;
+    if (index == 0) continue;
+
+    ant_value_t value = js_getprop_fallback_len(js, params, key, key_len);
+    if (is_err(value)) return value;
+    if (!st->stmt) return sqlite_state_error(js, "statement has been finalized");
+
+    result = sqlite_bind_value(js, st->stmt, index, value);
+    if (is_err(result)) return result;
+  }
+
+  return Ant_Value_Undefined;
+}
+
 static ant_value_t sqlite_bind_named(ant_t *js, sqlite_stmt_t *st, ant_value_t params) {
+  if (!sqlite_params_are_plain(params)) return sqlite_bind_named_observable(js, st, params);
+
   ant_iter_t iter = js_prop_iter_begin(js, params);
   ant_value_t result = Ant_Value_Undefined;
   const char *key = NULL;
@@ -1847,14 +1896,9 @@ static ant_value_t sqlite_bind_named(ant_t *js, sqlite_stmt_t *st, ant_value_t p
 
   while (js_prop_iter_next(&iter, &key, &key_len, &value)) {
     int index = 0;
-    result = sqlite_named_index(js, st, key, key_len, &index);
+    result = sqlite_named_param(js, st, key, key_len, &index);
     if (is_err(result)) break;
-
-    if (index == 0) {
-      if (st->flags & SQLITE_OPT_UNKNOWN_NAMED) continue;
-      result = sqlite_code_error(js, JS_ERR_GENERIC, "ERR_INVALID_STATE", "Unknown named parameter '%.*s'", (int)key_len, key);
-      break;
-    }
+    if (index == 0) continue;
 
     result = sqlite_bind_value(js, st->stmt, index, value);
     if (is_err(result)) break;
