@@ -465,3 +465,39 @@ fn request_chains_split_readable_and_writable_descriptors() {
   }
   assert_eq!(read_chain(&mem, DESC_BASE, 0, 32, 64).err(), Some(E2BIG));
 }
+
+#[test]
+fn fifos_never_block_the_device() {
+  let root = TempDir::new("fifo");
+  let (done, finished) = std::sync::mpsc::channel();
+  let mut p9 = server(&root, false);
+
+  std::thread::spawn(move || {
+    attach(&mut p9, 1);
+    ok(&mut p9, TMKNOD, &named(1, b"pipe", &[S_IFIFO | 0o644, 0, 0, 0]));
+    walk(&mut p9, 1, 2, &[b"pipe"]);
+
+    let mut fsync = 2u32.to_le_bytes().to_vec();
+    fsync.extend_from_slice(&0u32.to_le_bytes());
+    ok(&mut p9, TFSYNC, &fsync);
+    done.send("fsync").unwrap();
+
+    let mut write = read_body(2, 0, 4);
+    write.extend_from_slice(b"data");
+    assert_eq!(fails(&mut p9, TWRITE, &write), EINVAL);
+    done.send("write").unwrap();
+
+    let mut setattr = 2u32.to_le_bytes().to_vec();
+    setattr.extend_from_slice(&SETATTR_SIZE.to_le_bytes());
+    setattr.extend_from_slice(&[0u8; 48]);
+    assert_eq!(fails(&mut p9, TSETATTR, &setattr), EINVAL);
+    done.send("setattr").unwrap();
+
+    assert_eq!(fails(&mut p9, TREAD, &read_body(2, 0, 4)), EISDIR);
+    done.send("read").unwrap();
+  });
+
+  for step in ["fsync", "write", "setattr", "read"] {
+    assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(5)), Ok(step), "{step} on a FIFO blocked");
+  }
+}

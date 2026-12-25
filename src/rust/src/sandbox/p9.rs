@@ -117,6 +117,22 @@ fn io_errno(err: &io::Error) -> u32 {
   linux_errno(err.raw_os_error().unwrap_or(libc::EIO))
 }
 
+// The guest can create FIFOs, and opening one would block the device thread
+// until a peer shows up, so only regular files (and directories, for fsync) are opened.
+fn open_stored(host: &Path, options: &mut OpenOptions, allow_dir: bool) -> P9Result<fs::File> {
+  let check = |meta: fs::Metadata| match meta.file_type() {
+    kind if kind.is_file() || (allow_dir && kind.is_dir()) => Ok(()),
+    kind if kind.is_dir() => Err(EISDIR),
+    kind if kind.is_symlink() => Err(ELOOP),
+    _ => Err(EINVAL),
+  };
+  check(fs::symlink_metadata(host).map_err(|err| io_errno(&err))?)?;
+  let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+  let file = options.custom_flags(flags).open(host).map_err(|err| io_errno(&err))?;
+  check(file.metadata().map_err(|err| io_errno(&err))?)?;
+  Ok(file)
+}
+
 fn hash(path: &[u8]) -> u64 {
   let mut h = 1469598103934665603u64;
   for &byte in path {
@@ -699,7 +715,7 @@ impl P9 {
         return None;
       }
       self.stats.file_cache_misses += 1;
-      let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(host).ok()?;
+      let file = open_stored(host, OpenOptions::new().read(true), false).ok()?;
       let mut data = vec![0u8; size];
       file.read_exact_at(&mut data, 0).ok()?;
       self.file_cache_bytes += size;
@@ -809,8 +825,7 @@ impl P9 {
     let got = match self.cached_read(&path, &host, &info, offset, payload) {
       Some(got) => got,
       None => {
-        let file =
-          OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&host).map_err(|err| io_errno(&err))?;
+        let file = open_stored(&host, OpenOptions::new().read(true), false)?;
         file.read_at(payload, offset).map_err(|err| io_errno(&err))?
       }
     };
@@ -840,7 +855,7 @@ impl P9 {
     let data = req.rest().get(..count).ok_or(EINVAL)?;
     let path = self.fid_path(fid)?;
     let host = self.existing_path(&path)?;
-    let file = OpenOptions::new().write(true).open(&host).map_err(|err| io_errno(&err))?;
+    let file = open_stored(&host, OpenOptions::new().write(true), false)?;
     let written = file.write_at(data, offset).map_err(|err| io_errno(&err))?;
     self.stats.write_count += 1;
     self.stats.write_bytes += written as u64;
@@ -950,7 +965,7 @@ impl P9 {
     }
     let host = self.existing_path(&path)?;
     if valid & SETATTR_SIZE != 0 {
-      let file = OpenOptions::new().write(true).open(&host).map_err(|err| io_errno(&err))?;
+      let file = open_stored(&host, OpenOptions::new().write(true), false)?;
       file.set_len(size).map_err(|err| io_errno(&err))?;
     }
     self.clear_stat_cache();
@@ -961,7 +976,7 @@ impl P9 {
     req.need(15)?;
     let path = self.fid_path(req.u32()?)?;
     let (_, host) = self.stat_cached(&path)?;
-    if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&host) {
+    if let Ok(file) = open_stored(&host, OpenOptions::new().read(true), true) {
       let _ = file.sync_all();
     }
     Ok(())
