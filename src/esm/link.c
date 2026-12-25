@@ -484,6 +484,17 @@ static ant_value_t populate_namespace(ant_t *js, esm_module_t *mod) {
   return Ant_Value_Undefined;
 }
 
+// A module on a cycle can run before the modules it re-exports, so its importers see those uninitialized too.
+static void mark_exposed_owners(const esm_module_t *mod) {
+  if (!mod->cyclic) return;
+  const esm_exports_t *exports = &mod->record->exports;
+  for (uint32_t i = 0; i < exports->count; i++) {
+    const esm_export_t *item = &exports->items[i];
+    if (item->kind != ESM_EXPORT_BOUND && item->kind != ESM_EXPORT_NAMESPACE) continue;
+    if (item->owner && item->owner->record && item->owner->status == ESM_MODULE_LOADING) item->owner->cyclic = true;
+  }
+}
+
 ant_value_t esm_link_modules(ant_t *js, const esm_module_list_t *modules) {
   for (int i = 0; i < modules->count; i++) {
     esm_module_t *mod = modules->items[i];
@@ -497,6 +508,9 @@ ant_value_t esm_link_modules(ant_t *js, const esm_module_list_t *modules) {
     ant_value_t linked = link_imports(js, modules->items[i]);
     if (is_err(linked)) return linked;
   }
+
+  // importers come after what they import, so owners are visited once all their importers were
+  for (int i = modules->count - 1; i >= 0; i--) mark_exposed_owners(modules->items[i]);
 
   for (int i = 0; i < modules->count; i++) {
     ant_value_t populated = populate_namespace(js, modules->items[i]);

@@ -144,6 +144,23 @@ const tests = {
     assert.deepStrictEqual(result.probe.now(), ['later', 'main', 'later', 5]);
   },
 
+  async 'a leaf on a cycle uses what its barrel re-exports'() {
+    const { seen, now } = await load({
+      'main.mjs': `import './index.mjs'; export * from './a.mjs';`,
+      'index.mjs': `export { seen } from './a.mjs'; export { fn, Class, value, default as def } from './b.mjs'; export * as ns from './n.mjs'; export * from './s.mjs';`,
+      'a.mjs': `import { fn, Class, value, def, ns, star, late } from './index.mjs';
+        const probe = read => { try { return read(); } catch (error) { return error.name; } };
+        const all = () => [() => fn(), () => typeof Class, () => value, () => def(), () => ns.f(), () => ns.k, () => star(), () => late].map(probe);
+        export const seen = all(); export const now = () => all();`,
+      'b.mjs': `export function fn() { return 'fn'; } export class Class {} export let value = 1; value += 1; export default function () { return 'def'; }`,
+      'n.mjs': `export function f() { return 'f'; } export const k = 'k';`,
+      's.mjs': `export function star() { return 'star'; } export const late = 'late';`,
+    });
+    const tdz = 'ReferenceError';
+    assert.deepStrictEqual(seen, ['fn', tdz, tdz, 'def', 'f', tdz, 'star', tdz]);
+    assert.deepStrictEqual(now(), ['fn', 'function', 2, 'def', 'f', 'k', 'star', 'late']);
+  },
+
   async 'mutual recursion across a cycle'() {
     const { even, odd } = await load({
       'main.mjs': `import { odd } from './odd.mjs'; export function even(n) { return n === 0 || odd(n - 1); } export { odd };`,
