@@ -783,6 +783,7 @@ struct sv_func {
   bool is_curried_step: 1;
   bool is_fusable_leaf: 1;
   bool has_try: 1;
+  bool has_initial_yield: 1;
 
   bool jit_compile_failed: 1;
   bool jit_compiling: 1;

@@ -114,6 +114,7 @@ void emit_op(sv_compiler_t *c, sv_op_t op) {
     case OP_FINALLY:
     case OP_UNWIND_JMP:
     case OP_AWAIT_ITER_RESULT:
+    case OP_INITIAL_YIELD:
     case OP_YIELD: c->leaf_blocked = true; break;
     default: break;
   }

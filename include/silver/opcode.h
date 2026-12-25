@@ -236,6 +236,7 @@ OP_DEF(  AWAIT,             1,   1,   1, none)      /* promise -> resolved value
 OP_DEF(  AWAIT_RETURN,      1,   1,   0, none)      /* value -> (settles the async promise once awaited) */
 OP_DEF(  YIELD,             1,   1,   1, none)      /* val -> received */
 OP_DEF(  ASYNC_YIELD,       1,   1,   1, none)      /* val -> awaited val, or yields a primitive and skips the next YIELD */
+OP_DEF(  INITIAL_YIELD,     1,   0,   1, none)      /* suspend a generator whose parameters are bound -> first received */
 OP_DEF(  YIELD_STAR_INIT,   3,   1,   1, loc)       /* iterable -> undefined (delegate locals) */
 OP_DEF(  YIELD_STAR_NEXT,   3,   1,   1, loc)       /* sent -> final value | suspend */
 

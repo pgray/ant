@@ -430,6 +430,7 @@ export function targets() {
     'test_error_message_wording.cjs',
     'test_generator_abandon_memory.cjs',
     'test_generator_open_upvalue_gc.cjs',
+    'test_generator_param_binding.cjs',
     'test_escaped_keyword_names.cjs',
     'test_global_accessor_read.cjs',
     'test_headers_bytestring_wire.cjs',

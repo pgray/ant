@@ -520,7 +520,7 @@ static ant_value_t generator_resume_kind_inner(
   ant_value_t result;
   coro->yield_raw = false;
 
-  if (state == GEN_SUSPENDED_START) {
+  if (state == GEN_SUSPENDED_START && !coro->act) {
     sv_closure_t *closure = (vtype(coro->async_func) == kTypeFunction) ? js_func_closure(coro->async_func) : NULL;
     if (!closure || !closure->func) result = js_mkerr(js, "invalid generator function");
     else result = sv_execute_closure_entry(
@@ -739,15 +739,33 @@ void init_generator_module(ant_t *js) {
   mkprop(js, async_proto, js->sym.toStringTag_sym, Ant_String_FromLiteral(js, "AsyncGenerator"), ANT_PROP_ATTR_CONFIGURABLE);
 }
 
+__attribute__((noinline, cold))
+static ant_value_t generator_create_failed(ant_t *js, bool bound, ant_value_t *args, const char *message) {
+  if (bound) sv_activation_discard(js->vm, js->vm->suspend.entry_fp);
+  free(args);
+  return js_mkerr(js, "%s", message);
+}
+
 ant_value_t sv_call_generator_closure_dispatch(
   sv_vm_t *caller_vm, ant_t *js, sv_closure_t *closure,
   ant_value_t callee_func, ant_value_t super_val, ant_value_t new_target,
   ant_value_t this_val, ant_value_t *args, int argc
 ) {
   if (!closure || !closure->func) return js_mkerr(js, "invalid generator function");
+
+  // runs up to OP_INITIAL_YIELD. the frame stays on the VM stack, which keeps
+  // it rooted, until the coroutine captures it below
+  bool bound = closure->func->has_initial_yield;
+  if (bound) {
+    ant_value_t started = sv_execute_closure_entry(
+      js->vm, closure, callee_func, super_val,
+      new_target, this_val, args, argc, NULL
+    );
+    if (is_err(started)) return started;
+  }
   
   ant_value_t *copied_args = NULL;
-  if (argc > 0 && args) {
+  if (!bound && argc > 0 && args) {
     copied_args = malloc(sizeof(*copied_args) * (size_t)argc);
     if (!copied_args) return js_mkerr(js, "out of memory for generator args");
     memcpy(copied_args, args, sizeof(*copied_args) * (size_t)argc);
@@ -755,24 +773,27 @@ ant_value_t sv_call_generator_closure_dispatch(
 
   ant_value_t gen = js_mkgenerator(js);
   if (is_err(gen)) {
+    if (bound) sv_activation_discard(js->vm, js->vm->suspend.entry_fp);
     free(copied_args);
     return gen;
   }
 
   generator_data_t *data = malloc(sizeof(*data));
-  if (!data) {
-    free(copied_args);
-    return js_mkerr(js, "out of memory for generator data");
-  }
+  if (!data) return generator_create_failed(js, bound, copied_args, "out of memory for generator data");
 
   coroutine_t *coro = coroutine_alloc_detached(js);
-  if (!coro) {
+  sv_activation_t *act = coro && bound
+    ? sv_activation_capture(js->vm, js->vm->suspend.entry_fp, NULL)
+    : NULL;
+
+  if (!coro || (bound && !act)) {
+    free(coro);
     free(data);
-    free(copied_args);
-    return js_mkerr(js, "out of memory for generator");
+    return generator_create_failed(js, bound, copied_args, "out of memory for generator");
   }
 
   coro->js = js;
+  coro->act = act;
   coro->is_generator = true;
   coro->this_val = this_val;
   coro->super_val = super_val;
@@ -781,7 +802,7 @@ ant_value_t sv_call_generator_closure_dispatch(
   coro->async_func = callee_func;
   coro->owner_gen = gen;
   coro->args = copied_args;
-  coro->nargs = argc;
+  coro->nargs = copied_args ? argc : 0;
   coro->async_promise = Ant_Value_Undefined;
   coro->async_context = js->async_context;
   coroutine_hold(coro, CORO_HOLD_GENERATOR);

@@ -1711,6 +1711,10 @@ L_ASYNC_YIELD: {
   SUSPEND_YIELD(ip + sv_op_size[OP_ASYNC_YIELD] + sv_op_size[OP_YIELD], yielded);
 }
 
+L_INITIAL_YIELD: {
+  SUSPEND_YIELD(ip + sv_op_size[OP_INITIAL_YIELD], Ant_Value_Undefined);
+}
+
 L_YIELD: {
   ant_value_t yielded = vm->stack[--vm->sp];
   coroutine_t *coro = js->active_async_coro;

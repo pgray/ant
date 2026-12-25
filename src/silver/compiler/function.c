@@ -127,6 +127,30 @@ bool check_function_param_early_errors(
   return check_function_param_names(js, fn, strict, emit_error);
 }
 
+static bool param_default_is_inert(const sv_ast_t *node) {
+  if (!node) return false;
+  switch (node->type) {
+    case N_NUMBER: case N_STRING: case N_BOOL: case N_NULL: case N_UNDEF: return true;
+    case N_ARRAY: case N_OBJECT: return ast_argc(node) == 0;
+    default: return false;
+  }
+}
+
+static bool is_simple_target(const sv_ast_t *node) {
+  return node && node->type == N_IDENT;
+}
+
+static bool params_observable(const sv_ast_t *fn) {
+  for (int i = 0; i < ast_argc(fn); i++) {
+    const sv_ast_t *param = ast_arg(fn, i);
+    if (!param || param->type == N_IDENT) continue;
+    if (param->type == N_REST && is_simple_target(ast_right(param))) continue;
+    if (param->type == N_ASSIGN_PAT && is_simple_target(ast_left(param)) && param_default_is_inert(ast_right(param))) continue;
+    return true;
+  }
+  return false;
+}
+
 static bool params_capture(const sv_ast_t *node) {
   if (!node) return false;
   if (node->type == N_FUNC || node->type == N_CLASS) return true;
@@ -493,6 +517,12 @@ sv_func_t *compile_function_body(
     }
   }
 
+  bool has_initial_yield = (node->flags & FN_GENERATOR) && params_observable(node);
+  if (has_initial_yield) {
+    emit_op(&comp, OP_INITIAL_YIELD);
+    emit_op(&comp, OP_POP);
+  }
+
   if (node->flags & FN_FIELD_THUNK) emit_derived_field_inits(&comp);
 
   if ((node->flags & FN_CLASS_CTOR) && !(node->flags & FN_DERIVED_CTOR) &&
@@ -624,6 +654,7 @@ sv_func_t *compile_function_body(
   func->is_async = !!(node->flags & FN_ASYNC);
   func->has_await = false;
   func->is_generator = !!(node->flags & FN_GENERATOR);
+  func->has_initial_yield = has_initial_yield;
   func->is_method = !!(node->flags & FN_METHOD);
   if (comp.super_referenced) node->flags |= FN_USES_SUPER;
   func->is_derived_ctor = !!(node->flags & FN_DERIVED_CTOR);
