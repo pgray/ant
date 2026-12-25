@@ -310,6 +310,14 @@ static void compile_super_assign(sv_compiler_t *c, sv_ast_t *node) {
   emit_super_put(c, target);
 }
 
+static bool reject_call_target(sv_compiler_t *c, sv_ast_t *target) {
+  static const char message[] = "Invalid assignment target";
+  if (target->type != N_CALL) return false;
+  compile_expr(c, target);
+  emit_throw_error(c, JS_ERR_REFERENCE, message, sizeof(message) - 1);
+  return true;
+}
+
 void compile_update(sv_compiler_t *c, sv_ast_t *node) {
   bool prefix = (node->flags & 1);
   bool is_inc = (node->op == TOK_POSTINC);
@@ -319,6 +327,7 @@ void compile_update(sv_compiler_t *c, sv_ast_t *node) {
     compile_super_update(c, target, prefix, is_inc);
     return;
   }
+  if (reject_call_target(c, target)) return;
 
   if (target->type == N_IDENT) {
     emit_get_var(c, ast_str(target), ast_len(target));
@@ -387,6 +396,7 @@ void compile_assign(sv_compiler_t *c, sv_ast_t *node) {
     compile_super_assign(c, node);
     return;
   }
+  if (reject_call_target(c, target)) return;
   
   if (target->type == N_UNDEF && undefined_shadowed(c)) {
     sv_ast_retype(target, N_IDENT);
@@ -640,6 +650,9 @@ void compile_lhs_set(sv_compiler_t *c, sv_ast_t *target, bool keep) {
       emit_op(c, OP_SWAP);
     }
     emit_super_put(c, target);
+    if (!keep) emit_op(c, OP_POP);
+  } else if (reject_call_target(c, target)) {
+    emit_op(c, OP_POP);
     if (!keep) emit_op(c, OP_POP);
   } else if (target->type == N_IDENT) {
     emit_set_var(c, ast_str(target), ast_len(target), keep);

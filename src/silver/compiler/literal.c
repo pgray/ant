@@ -589,6 +589,7 @@ void compile_func_expr(sv_compiler_t *c, sv_ast_t *node) {
   if (has_name) {
     begin_scope(c);
     name_local = add_local(c, ast_str(node), ast_len(node), true, c->scope_depth);
+    c->locals[name_local].binding.self_name = true;
     emit_op(c, OP_UNDEF);
     emit_put_local(c, name_local);
   }

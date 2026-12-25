@@ -593,6 +593,7 @@ bool sv_eval_env_try_put(
     js, JS_ERR_REFERENCE,
     "Cannot access '%.*s' before initialization", (int)len, name
   );
+  else if (binding->is_const && (binding->kind & SV_EVAL_BIND_SELF_NAME) && !sv_vm_is_strict(js->vm)) *out = value;
   else if (binding->is_const)
     *out = js_mkerr_typed(js, JS_ERR_TYPE, "assignment to constant variable");
   else if (!sv_eval_binding_store(js, state, binding, value))

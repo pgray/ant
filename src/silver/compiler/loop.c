@@ -146,6 +146,7 @@ static void compile_for_update(sv_compiler_t *c, sv_ast_t *upd) {
   bool local_step =
     upd->type == N_UPDATE && ast_right(upd) && ast_right(upd)->type == N_IDENT &&
     (slot = resolve_local_slot(c, ast_str(ast_right(upd)), ast_len(ast_right(upd)))) >= 0 &&
+    !c->locals[c->param_locals + slot].is_const &&
     !c->locals[c->param_locals + slot].captured &&
     !local_with_shadowed(c, ast_str(ast_right(upd)), ast_len(ast_right(upd)));
   if (!local_step) {

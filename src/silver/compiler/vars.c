@@ -532,6 +532,11 @@ void emit_local_export_writes(sv_compiler_t *c, int local) {
   emit_export_writes_from_stack(c, exports);
 }
 
+static void emit_const_write(sv_compiler_t *c, const char *name, uint32_t len, const sv_binding_meta_t *meta, bool keep) {
+  if (!meta->self_name || c->is_strict) emit_const_assign_error(c, name, len);
+  else if (!keep) emit_op(c, OP_POP);
+}
+
 static void emit_set_var_plain(sv_compiler_t *c, const char *name, uint32_t len, bool keep) {
   int local = resolve_local(c, name, len);
   if (local != -1) {
@@ -541,7 +546,7 @@ static void emit_set_var_plain(sv_compiler_t *c, const char *name, uint32_t len,
         emit_slot_atom_op(c, OP_GET_LOCAL_CHK, local, name, len);
         emit_op(c, OP_POP);
       }
-      emit_const_assign_error(c, name, len);
+      emit_const_write(c, name, len, &c->locals[local].binding, keep);
       return;
     }
     uint8_t old_type = c->locals[local].inferred_type;
@@ -583,7 +588,7 @@ static void emit_set_var_plain(sv_compiler_t *c, const char *name, uint32_t len,
         emit_u16(c, (uint16_t)upval);
         emit_op(c, OP_POP);
       }
-      emit_const_assign_error(c, name, len);
+      emit_const_write(c, name, len, &c->upval_bindings[upval], keep);
       return;
     }
     const sv_export_name_t *exports = c->upval_bindings[upval].exports;

@@ -158,7 +158,7 @@ static inline bool has_active_with_scope(const sv_compiler_t *c) {
 }
 
 static inline bool has_implicit_arguments_obj(const sv_compiler_t *c) {
-  return c && !c->is_arrow && c->enclosing && !sv_compile_mode_is_eval(c->mode);
+  return c && !c->is_arrow && c->enclosing && c->mode != SV_COMPILE_REPL && !sv_compile_mode_is_eval(c->mode);
 }
 
 static inline void note_eval_reads_arguments(sv_compiler_t *c) {

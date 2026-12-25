@@ -99,6 +99,7 @@ static bool eval_scope_builder_add_binding(
   if ((kind & SV_EVAL_BIND_KIND_MASK) == SV_EVAL_BIND_PARAM) scope->binds_params = true;
   if (meta->import_kind == SV_IMPORT_BIND_DEFAULT) kind |= SV_EVAL_BIND_IMPORT_DEFAULT;
   if (meta->import_kind == SV_IMPORT_BIND_NAMED) kind |= SV_EVAL_BIND_IMPORT_NAMED;
+  if (meta->self_name) kind |= SV_EVAL_BIND_SELF_NAME;
   
   scope->bindings[binding_index] = (sv_runtime_binding_t){
     name, len, index, kind, is_const,

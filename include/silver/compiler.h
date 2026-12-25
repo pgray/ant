@@ -58,6 +58,7 @@ typedef struct {
   uint32_t import_name_len;
   sv_export_name_t *exports;
   bool may_tdz;
+  bool self_name;
 } sv_binding_meta_t;
 
 typedef struct {
