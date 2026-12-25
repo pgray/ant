@@ -213,6 +213,7 @@ export function targets() {
     'test_array_proto_abort_regexp.mjs',
     'test_array_length_coercion.cjs',
     'test_object_spread_large_arrays.cjs',
+    'test_date_setter_coercion.cjs',
     'test_date_to_temporal_instant.cjs',
     'test_eval_cache_shared_scope.cjs',
     'test_eval_cache_this_binding.cjs',

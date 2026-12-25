@@ -806,6 +806,30 @@ static bool date_parse_string_to_ms(ant_t *js, ant_value_t arg, double *out_ms) 
   return true;
 }
 
+static ant_value_t date_fields_from_args(
+  ant_t *js, ant_value_t *args, int count, int first_field, date_fields_t *fields, bool *finite
+) {
+  *finite = true;
+  for (int i = 0; i < count; i++) {
+    double number = js_to_number(js, args[i]);
+    if (isfinite(number)) date_fields_set(fields, (date_field_index_t)(first_field + i), trunc(number));
+    else if (Ant_Exception_Pending(js)) return Ant_Exception_Current(js);
+    else *finite = false;
+  }
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t date_time_from_components(ant_t *js, ant_value_t *args, int nargs, bool local_time, double *out) {
+  date_fields_t fields = { .day = 1 };
+  bool finite;
+  ant_value_t status = date_fields_from_args(js, args, date_min_int(nargs, 7), DATE_FIELD_YEAR, &fields, &finite);
+  if (is_err(status)) return status;
+
+  if (fields.year >= 0 && fields.year < 100) fields.year += 1900;
+  *out = finite ? date_make_fields(&fields, local_time) : ANT_NAN;
+  return Ant_Value_Undefined;
+}
+
 static ant_value_t builtin_Date(ant_params_t) {
   double val;
   static const date_string_spec_t kDateToStringSpec = {
@@ -836,21 +860,8 @@ static ant_value_t builtin_Date(ant_params_t) {
       val = date_timeclip(val);
     }
   } else {
-    date_fields_t fields = {0};
-    fields.day = 1;
-    int n = nargs;
-    if (n > 7) n = 7;
-
-    int i;
-    for (i = 0; i < n; i++) {
-      double a = js_to_number(js, args[i]);
-      if (!isfinite(a)) break;
-      double t = trunc(a);
-      date_fields_set(&fields, (date_field_index_t)i, t);
-      if (i == 0 && fields.year >= 0 && fields.year < 100) fields.year += 1900;
-    }
-
-    val = (i == n) ? date_make_fields(&fields, 1) : ANT_NAN;
+    ant_value_t status = date_time_from_components(js, args, nargs, true, &val);
+    if (is_err(status)) return status;
   }
 
   js_set_slot(call_this, SLOT_DATA, Ant_Value_FromNumber(val));
@@ -862,20 +873,9 @@ static ant_value_t builtin_Date(ant_params_t) {
 static ant_value_t builtin_Date_UTC(ant_params_t) {
   if (nargs == 0) return Ant_Value_FromNumber(ANT_NAN);
 
-  date_fields_t fields = {0};
-  fields.day = 1;
-  int n = nargs;
-  if (n > 7) n = 7;
-
-  for (int i = 0; i < n; i++) {
-    double a = js_to_number(js, args[i]);
-    if (!isfinite(a)) return Ant_Value_FromNumber(ANT_NAN);
-    double t = trunc(a);
-    date_fields_set(&fields, (date_field_index_t)i, t);
-    if (i == 0 && fields.year >= 0 && fields.year < 100) fields.year += 1900;
-  }
-
-  return Ant_Value_FromNumber(date_make_fields(&fields, 0));
+  double value;
+  ant_value_t status = date_time_from_components(js, args, nargs, false, &value);
+  return is_err(status) ? status : Ant_Value_FromNumber(value);
 }
 
 static ant_value_t builtin_Date_parse(ant_params_t) {
@@ -916,15 +916,13 @@ static ant_value_t date_set_field(ant_native_params_t, ant_value_t call_this, da
   
   if (res < 0) return err;
   int n = date_min_int(nargs, spec.end_field_exclusive - spec.first_field);
+  bool finite;
   
-  for (int i = 0; i < n; i++) {
-    double a = js_to_number(js, args[i]);
-    if (!isfinite(a)) return date_set_this_time_value(js, call_this, ANT_NAN);
-    date_fields_set(&fields, (date_field_index_t)(spec.first_field + i), trunc(a));
-  }
+  ant_value_t status = date_fields_from_args(js, args, n, spec.first_field, &fields, &finite);
+  if (is_err(status)) return status;
 
   if (!res) return Ant_Value_FromNumber(ANT_NAN);
-  if (nargs > 0) d = date_make_fields(&fields, spec.local_time);
+  if (nargs > 0 && finite) d = date_make_fields(&fields, spec.local_time);
 
   return date_set_this_time_value(js, call_this, d);
 }
@@ -1025,6 +1023,7 @@ static ant_value_t builtin_Date_setTime(ant_params_t) {
   if (!date_this_time_value(js, call_this, &cur, &err)) return err;
 
   double v = (nargs > 0) ? js_to_number(js, args[0]) : ANT_NAN;
+  if (isnan(v) && Ant_Exception_Pending(js)) return Ant_Exception_Current(js);
   return date_set_this_time_value(js, call_this, date_timeclip(v));
 }
 
@@ -1164,12 +1163,12 @@ static ant_value_t builtin_Date_setUTCDate(ant_params_t) {
 }
 
 static ant_value_t builtin_Date_setMonth(ant_params_t) {
-  static const date_set_field_spec_t kSpec = {DATE_FIELD_MONTH, DATE_FIELD_DAY_OF_MONTH, true};
+  static const date_set_field_spec_t kSpec = {DATE_FIELD_MONTH, DATE_FIELD_HOUR, true};
   return date_set_field(js, args, nargs, call_this, kSpec);
 }
 
 static ant_value_t builtin_Date_setUTCMonth(ant_params_t) {
-  static const date_set_field_spec_t kSpec = {DATE_FIELD_MONTH, DATE_FIELD_DAY_OF_MONTH, false};
+  static const date_set_field_spec_t kSpec = {DATE_FIELD_MONTH, DATE_FIELD_HOUR, false};
   return date_set_field(js, args, nargs, call_this, kSpec);
 }
 
@@ -1189,7 +1188,7 @@ static ant_value_t builtin_Date_setYear(ant_params_t) {
   if (!date_this_time_value(js, call_this, &y, &err)) return err;
 
   y = (nargs > 0) ? js_to_number(js, args[0]) : ANT_NAN;
-  if (isnan(y)) return date_set_this_time_value(js, call_this, y);
+  if (isnan(y)) return Ant_Exception_Pending(js) ? Ant_Exception_Current(js) : date_set_this_time_value(js, call_this, y);
 
   if (isfinite(y)) {
     y = trunc(y);
@@ -1207,6 +1206,7 @@ static ant_value_t date_to_primitive_number(ant_t *js, ant_value_t obj) {
   ant_value_t to_primitive_sym = js->sym.toPrimitive_sym;
   if (vtype(to_primitive_sym) == kTypeSymbol) {
     ant_value_t ex = js_get_sym(js, obj, to_primitive_sym);
+    if (is_err(ex)) return ex;
     uint8_t et = vtype(ex);
     if (et == kTypeFunction || et == kTypeBuiltin) {
       ant_value_t hint = js_mkstr(js, "number", 6);
@@ -1223,6 +1223,7 @@ static ant_value_t date_to_primitive_number(ant_t *js, ant_value_t obj) {
   const char *methods[2] = {"valueOf", "toString"};
   for (int i = 0; i < 2; i++) {
     ant_value_t method = js_getprop_fallback(js, obj, methods[i]);
+    if (is_err(method)) return method;
     uint8_t mt = vtype(method);
     if (mt == kTypeFunction || mt == kTypeBuiltin) {
       ant_value_t result = sv_vm_call(js->vm, js, method, obj, NULL, 0, NULL, Ant_Value_Undefined);
@@ -1236,7 +1237,10 @@ static ant_value_t date_to_primitive_number(ant_t *js, ant_value_t obj) {
 
 static ant_value_t builtin_Date_toJSON(ant_params_t) {
   if (!is_object_type(call_this)) {
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Date.prototype.toJSON called on non-object");
+    if (!is_boxable_primitive_type(vtype(call_this)))
+      return js_mkerr_typed(js, JS_ERR_TYPE, "Date.prototype.toJSON called on null or undefined");
+    call_this = js_normalize_sloppy_this(js, call_this);
+    if (is_err(call_this)) return call_this;
   }
 
   ant_value_t tv = date_to_primitive_number(js, call_this);
@@ -1247,6 +1251,7 @@ static ant_value_t builtin_Date_toJSON(ant_params_t) {
   }
 
   ant_value_t method = js_getprop_fallback(js, call_this, "toISOString");
+  if (is_err(method)) return method;
   uint8_t mt = vtype(method);
   if (mt != kTypeFunction && mt != kTypeBuiltin) {
     return js_mkerr_typed(js, JS_ERR_TYPE, "object needs toISOString method");
@@ -1284,6 +1289,7 @@ static ant_value_t date_toPrimitive(ant_params_t) {
 
   for (int i = 0; i < 2; i++) {
     ant_value_t method = js_getprop_fallback(js, call_this, methods[i]);
+    if (is_err(method)) return method;
     uint8_t mt = vtype(method);
     if (mt == kTypeFunction || mt == kTypeBuiltin) {
       ant_value_t result = sv_vm_call(js->vm, js, method, call_this, NULL, 0, NULL, Ant_Value_Undefined);
@@ -1355,7 +1361,10 @@ void init_date_module(ant_t *js) {
   defalias_of(js, date_proto, "toGMTString", "toUTCString");
   ant_value_t to_primitive_sym = js->sym.toPrimitive_sym;
   
-  if (vtype(to_primitive_sym) == kTypeSymbol) defmethod_sym(js, date_proto, to_primitive_sym, Ant_Function_CreateWithArity(date_toPrimitive, 1));
+  if (vtype(to_primitive_sym) == kTypeSymbol) mkprop(
+    js, date_proto, to_primitive_sym,
+    Ant_Function_CreateWithMeta(date_toPrimitive, "[Symbol.toPrimitive]", 1, 0), ANT_PROP_ATTR_CONFIGURABLE
+  );
   ant_value_t date_ctor_func = Ant_Function_CreateIntrinsicConstructor(js, builtin_Date, date_proto, "Date", 7);
   
   static const ant_cfunc_meta_t date_ctor_methods[] = {
