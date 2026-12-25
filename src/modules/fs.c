@@ -198,6 +198,51 @@ static uv_buf_t fs_write_buf(const void *data, size_t len) {
   return uv_buf_init((char *)data, (unsigned int)(len < INT_MAX ? len : INT_MAX));
 }
 
+static fs_encoding_t parse_encoding(ant_t *js, ant_value_t arg);
+
+static ant_value_t fs_check_encoding(ant_t *js, ant_value_t encoding) {
+  if (!js_truthy(js, encoding) || Ant_Buffer_IsEncoding(js, encoding)) return Ant_Value_Undefined;
+
+  size_t len = 0;
+  const char *name = vtype(encoding) == kTypeString ? js_getstr(js, encoding, &len) : NULL;
+  if (name && len == 6 && memcmp(name, "buffer", 6) == 0) return Ant_Value_Undefined;
+
+  return Ant_Error_CreateInvalidArgValue(js, "encoding", NULL, encoding);
+}
+
+static ant_value_t fs_encode_string(ant_t *js, ant_value_t *data, ant_value_t encoding) {
+  if (vtype(*data) != kTypeString) return Ant_Value_Undefined;
+
+  const char *str = js_getstr(js, *data, NULL);
+  bool utf8 = vtype(encoding) != kTypeString || parse_encoding(js, encoding) == FS_ENC_UTF8;
+  if (utf8 && str && str_is_valid_utf8(str)) return Ant_Value_Undefined;
+
+  ant_value_t encoded = Ant_Buffer_FromString(js, *data, encoding);
+  if (is_err(encoded)) return encoded;
+
+  *data = encoded;
+  return Ant_Value_Undefined;
+}
+
+// write() and writeSync() fall back to UTF-8 for an unknown encoding, but reject odd hex.
+static ant_value_t fs_encode_write_string(ant_t *js, ant_value_t *data, ant_value_t encoding) {
+  if (vtype(*data) != kTypeString) return Ant_Value_Undefined;
+  if (!Ant_Buffer_IsEncoding(js, encoding)) return fs_encode_string(js, data, Ant_Value_Undefined);
+
+  size_t enc_len = 0, len = 0;
+  const char *enc = js_getstr(js, encoding, &enc_len);
+  const char *str = js_getstr(js, *data, &len);
+  size_t units = enc_len == 3 ? utf16_strlen(str, len) : 0;
+
+  if (units % 2 != 0) {
+    char message[128];
+    snprintf(message, sizeof(message), "The argument 'encoding' is invalid for data of length %zu. Received '%.3s'", units, enc);
+    return js_mkerr_code(js, JS_ERR_TYPE, "ERR_INVALID_ARG_VALUE", message);
+  }
+
+  return fs_encode_string(js, data, encoding);
+}
+
 static ant_value_t fs_get_write_data_arg(
   ant_t *js,
   ant_value_t value,
@@ -1054,6 +1099,11 @@ static ant_value_t fs_create_writestream_impl(ant_t *js, ant_value_t path_arg, a
   fs_stream_setup_t setup;
   ant_value_t result = fs_stream_setup(js, path_arg, options_arg, &setup);
   if (is_err(result)) return result;
+
+  ant_value_t encoding = js_get(js, setup.options, "encoding");
+  ant_value_t encoding_err = fs_check_encoding(js, encoding);
+  if (is_err(encoding_err)) return encoding_err;
+  if (js_truthy(js, encoding)) js_set(js, setup.stream_options, "defaultEncoding", encoding);
 
   ant_value_t start_val = fs_stream_validate_position(js, "start", js_get(js, setup.options, "start"));
   if (is_err(start_val)) return start_val;
@@ -2215,6 +2265,25 @@ static ant_value_t builtin_fs_filehandle_read(ant_params_t) {
   return fs_resolved_promise(js, out);
 }
 
+static ant_value_t fs_write_file_encoding(ant_t *js, ant_value_t options, ant_value_t *encoding) {
+  *encoding = Ant_Value_Undefined;
+  if (is_undefined(options) || is_null(options) || is_callable(options)) return Ant_Value_Undefined;
+
+  if (is_object_type(options)) options = js_get(js, options, "encoding");
+  else if (vtype(options) != kTypeString)
+    return Ant_Error_CreateInvalidArgType(js, "options", "one of type string or object", options);
+
+  if (is_err(options)) return options;
+  *encoding = options;
+  return fs_check_encoding(js, options);
+}
+
+static ant_value_t fs_encode_write_file_data(ant_t *js, ant_value_t *data, ant_value_t options) {
+  ant_value_t encoding;
+  ant_value_t err = fs_write_file_encoding(js, options, &encoding);
+  return is_err(err) ? err : fs_encode_string(js, data, encoding);
+}
+
 static int fs_close_sync(uv_file fd) {
   uv_fs_t req;
   int rc = uv_fs_close(NULL, &req, fd, NULL);
@@ -2252,8 +2321,14 @@ static ant_value_t builtin_fs_filehandle_write(ant_params_t) {
   int64_t position = -1;
 
   if (vtype(args[0]) == kTypeString) {
-    write_data = js_getstr(js, args[0], &write_len);
-    if (!write_data) return fs_rejected_promise(js, js_mkerr(js, "Failed to get string"));
+    fs_write_data_t data;
+    ant_value_t encoded = args[0];
+    ant_value_t err = fs_encode_write_string(js, &encoded, nargs > 2 ? args[2] : Ant_Value_Undefined);
+    if (!is_err(err)) err = fs_get_write_data_arg(js, encoded, "FileHandle.write", &data);
+    if (is_err(err)) return fs_rejected_promise(js, err);
+
+    write_data = data.data;
+    write_len = data.len;
     if (nargs >= 2 && vtype(args[1]) == kTypeNumber) position = (int64_t)Ant_Value_AsNumberUnchecked(args[1]);
   } else {
     fs_io_args_t io = fs_io_args_init();
@@ -2296,20 +2371,14 @@ static ant_value_t builtin_fs_filehandle_writeFile(ant_params_t) {
   if (is_err(fd_val)) return fs_rejected_promise(js, fd_val);
   if (nargs < 1) return fs_rejected_promise(js, js_mkerr(js, "FileHandle.writeFile() requires data"));
 
-  const char *data = NULL;
-  size_t len = 0;
+  ant_value_t err = fs_encode_write_file_data(js, &args[0], nargs > 1 ? args[1] : Ant_Value_Undefined);
+  if (is_err(err)) return fs_rejected_promise(js, err);
 
-  if (vtype(args[0]) == kTypeString) {
-    data = js_getstr(js, args[0], &len);
-    if (!data) return fs_rejected_promise(js, js_mkerr(js, "Failed to get string"));
-  } else {
-    uint8_t *bytes;
-    if (!fs_view_bytes(args[0], &bytes, &len))
-      return fs_rejected_promise(js, js_mkerr(js, "FileHandle.writeFile() data must be a Buffer, TypedArray, DataView, or string"));
-    data = (const char *)bytes;
-  }
+  fs_write_data_t data;
+  err = fs_get_write_data_arg(js, args[0], "FileHandle.writeFile", &data);
+  if (is_err(err)) return fs_rejected_promise(js, err);
 
-  int result = fs_write_all_fd((uv_file)(int)Ant_Value_AsNumberUnchecked(fd_val), data, len);
+  int result = fs_write_all_fd((uv_file)(int)Ant_Value_AsNumberUnchecked(fd_val), data.data, data.len);
   if (result < 0) return fs_rejected_promise(js, fs_mk_uv_error(js, result, "write", NULL, NULL));
 
   return fs_resolved_promise(js, Ant_Value_Undefined);
@@ -3161,7 +3230,11 @@ static ant_value_t fs_write_file_sync_impl(
   if (nargs < 2) return js_mkerr(js, "%s() requires path and data arguments", fn_name);
 
   fs_write_options_t opts = { default_flags, 0666 };
-  ant_value_t opts_result = fs_parse_write_options(js, nargs > 2 ? args[2] : Ant_Value_Undefined, &opts);
+  ant_value_t options = nargs > 2 ? args[2] : Ant_Value_Undefined;
+  ant_value_t opts_result = fs_parse_write_options(js, options, &opts);
+  if (is_err(opts_result)) return opts_result;
+
+  opts_result = fs_encode_write_file_data(js, &args[1], options);
   if (is_err(opts_result)) return opts_result;
 
   uv_file fd = -1;
@@ -3876,7 +3949,11 @@ static ant_value_t builtin_fs_writeFile(ant_params_t) {
   if (nargs < 2) return js_mkerr(js, "writeFile() requires path and data arguments");
 
   fs_write_options_t opts = { FS_WRITE_FLAGS, 0666 };
-  ant_value_t opts_result = fs_parse_write_options(js, nargs > 2 ? args[2] : Ant_Value_Undefined, &opts);
+  ant_value_t options = nargs > 2 ? args[2] : Ant_Value_Undefined;
+  ant_value_t opts_result = fs_parse_write_options(js, options, &opts);
+  if (is_err(opts_result)) return opts_result;
+
+  opts_result = fs_encode_write_file_data(js, &args[1], options);
   if (is_err(opts_result)) return opts_result;
 
   args[0] = Ant_FS_CoercePath(js, args[0]);
@@ -5755,16 +5832,17 @@ static ant_value_t builtin_fs_writeSync(ant_params_t) {
   int fd = (int)Ant_Value_AsNumberUnchecked(args[0]);
   
   if (vtype(args[1]) == kTypeString) {
-    size_t str_len;
-    const char *str = js_getstr(js, args[1], &str_len);
-    if (!str) return js_mkerr(js, "Failed to get string");
+    fs_write_data_t data;
+    ant_value_t err = fs_encode_write_string(js, &args[1], nargs > 3 ? args[3] : Ant_Value_Undefined);
+    if (!is_err(err)) err = fs_get_write_data_arg(js, args[1], "writeSync", &data);
+    if (is_err(err)) return err;
     
     int64_t position = -1;
     if (nargs >= 3 && vtype(args[2]) == kTypeNumber)
       position = (int64_t)Ant_Value_AsNumberUnchecked(args[2]);
     
     uv_fs_t req;
-    uv_buf_t buf = fs_write_buf(str, str_len);
+    uv_buf_t buf = fs_write_buf(data.data, data.len);
     int result = uv_fs_write(js->loop, &req, fd, &buf, 1, position, NULL);
     uv_fs_req_cleanup(&req);
     
@@ -5806,15 +5884,16 @@ static ant_value_t builtin_fs_write_fd(ant_params_t) {
   int64_t position = -1;
   
   if (vtype(args[1]) == kTypeString) {
-    size_t str_len;
-    const char *str = js_getstr(js, args[1], &str_len);
-    if (!str) return js_mkerr(js, "Failed to get string");
+    fs_write_data_t data;
+    ant_value_t err = fs_encode_write_string(js, &args[1], nargs > 3 ? args[3] : Ant_Value_Undefined);
+    if (!is_err(err)) err = fs_get_write_data_arg(js, args[1], "write", &data);
+    if (is_err(err)) return err;
     
     if (nargs >= 3 && vtype(args[2]) == kTypeNumber)
       position = (int64_t)Ant_Value_AsNumberUnchecked(args[2]);
     
-    write_data = str;
-    write_len = str_len;
+    write_data = data.data;
+    write_len = data.len;
   } else {
     fs_io_args_t io = fs_io_args_init();
     if (nargs >= 3 && vtype(args[2]) == kTypeObject) fs_io_args_from_options(js, args[2], &io);
