@@ -204,6 +204,25 @@ static ant_value_t builtin_error_stack_set(ant_params_t) {
   return Ant_Value_Undefined;
 }
 
+// Error.prototype.stack. Errors with a captured stack also have the own accessor
+// defined by js_error_define_stack, as in V8, which shadows this one.
+static ant_value_t builtin_error_proto_stack_get(ant_params_t) {
+  if (!is_object_type(call_this) && vtype(call_this) != kTypeBuiltin)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "get Error.prototype.stack called on non-object");
+  if (js_get_slot(call_this, SLOT_ERROR_BRAND) != Ant_Value_True) return Ant_Value_Undefined;
+  
+  ant_value_t stack = js_error_stack_value(js, call_this);
+  return vtype(stack) == kTypeUndefined ? js_error_header_text(js, call_this) : stack;
+}
+
+static ant_value_t builtin_error_proto_stack_set(ant_params_t) {
+  if (!is_object_type(call_this) && vtype(call_this) != kTypeBuiltin)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "set Error.prototype.stack called on non-object");
+  if (nargs < 1 || vtype(args[0]) != kTypeString)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Error.prototype.stack must be set to a string");
+  return js_set_ignoring_prototype(js, call_this, js->builtins.error_protos[JS_ERR_GENERIC], js_mkstr(js, "stack", 5), args[0]);
+}
+
 void js_error_define_stack(ant_t *js, ant_value_t obj, ant_value_t record, ant_value_t text) {
   js_reserve_slots(obj, 3);
   js_set_slot_wb(js, obj, SLOT_ERROR_STACK, record);
@@ -688,22 +707,24 @@ ant_value_t Ant_Error_CreateConstructor(ant_t *js, const char *name, ant_value_t
   return Ant_Error_CreateConstructorEx(js, name, Ant_Function_CreateWithArity(builtin_Error, 1), out_proto);
 }
 
-static ant_value_t builtin_Error_toString(ant_params_t) {  
-  ant_value_t name = js_getprop_fallback_len(js, call_this, "name", 4);
-  if (vtype(name) == kTypeUndefined) name = js_mkstr(js, "Error", 5);
-  else if (vtype(name) != kTypeString) {
-    const char *s = js_str(js, name);
-    name = js_mkstr(js, s, strlen(s));
-  }
-  name = js_error_display_name(js, call_this, name);
+static ant_value_t error_string_part(ant_t *js, ant_value_t obj, const char *key, size_t key_len, const char *fallback) {
+  ant_value_t v = js_getprop_fallback_len(js, obj, key, key_len);
+  if (is_err(v) || vtype(v) == kTypeString) return v;
+  return vtype(v) == kTypeUndefined ? js_mkstr(js, fallback, strlen(fallback)) : js_template_to_string(js, v);
+}
+
+static ant_value_t builtin_Error_toString(ant_params_t) {
+  if (!is_object_type(call_this) && vtype(call_this) != kTypeBuiltin)
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Error.prototype.toString requires that 'this' be an Object");
+  
+  ant_value_t name = error_string_part(js, call_this, "name", 4, "Error");
+  if (!is_err(name)) name = js_error_display_name(js, call_this, name);
   if (is_err(name)) return name;
   
-  ant_value_t msg = js_getprop_fallback_len(js, call_this, "message", 7);
-  if (vtype(msg) == kTypeUndefined) msg = js_mkstr(js, "", 0);
-  else if (vtype(msg) != kTypeString) {
-    const char *s = js_str(js, msg);
-    msg = js_mkstr(js, s, strlen(s));
-  }
+  GC_ROOT_SCOPE(root_mark, js);
+  GC_ROOT_PIN(js, name);
+  ant_value_t msg = error_string_part(js, call_this, "message", 7, "");
+  if (is_err(msg)) return msg;
   
   ant_offset_t name_len, msg_len;
   ant_offset_t name_off = vstr(js, name, &name_len);
@@ -803,6 +824,11 @@ void js_errors_init(ant_t *js, ant_value_t object_proto, ant_value_t function_pr
   mkprop_bytes(js, error_proto, "name", 4, Ant_String_FromLiteral(js, "Error"), JS_DESC_W | JS_DESC_C);
   mkprop_bytes(js, error_proto, "message", 7, js_mkstr(js, "", 0), JS_DESC_W | JS_DESC_C);
   defmethod(js, error_proto, "toString", 8, Ant_Function_Create(builtin_Error_toString));
+  js_set_accessor_desc(
+    js, error_proto, "stack", 5,
+    Ant_Function_CreateWithMeta(builtin_error_proto_stack_get, "get stack", 0, 0),
+    Ant_Function_CreateWithMeta(builtin_error_proto_stack_set, "set stack", 1, 0), JS_DESC_C
+  );
   js->builtins.error_protos[JS_ERR_GENERIC] = error_proto;
   
   ant_value_t err_ctor_obj = mkobj(js, 0);
@@ -853,6 +879,7 @@ void js_errors_init(ant_t *js, ant_value_t object_proto, ant_value_t function_pr
   ant_value_t suppressed_proto = Ant_Object_CreateBare(js);
   set_proto(js, suppressed_proto, error_proto);
   mkprop_bytes(js, suppressed_proto, "name", 4, Ant_String_FromLiteral(js, "SuppressedError"), JS_DESC_W | JS_DESC_C);
+  mkprop_bytes(js, suppressed_proto, "message", 7, js_mkstr(js, "", 0), JS_DESC_W | JS_DESC_C);
   js->builtins.suppressed_error_proto = suppressed_proto;
   
   ant_value_t suppressed_ctor = mkobj(js, 0);
