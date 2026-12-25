@@ -47,6 +47,34 @@ typedef struct {
 } stdio_spec_t;
 
 typedef struct {
+  char *cwd;
+  char *shell;
+  char *argv0;
+  uint64_t timeout_ms;
+  size_t max_buffer;
+  uv_uid_t uid;
+  uv_gid_t gid;
+  unsigned int flags;
+  int kill_signal;
+  bool use_shell;
+} child_options_t;
+
+static constexpr size_t CHILD_MAX_BUFFER_DEFAULT = 1024 * 1024;
+
+typedef enum: uint8_t {
+  CHILD_API_SPAWN,
+  CHILD_API_FORK,
+  CHILD_API_EXEC,
+  CHILD_API_EXEC_FILE,
+} child_api_t;
+
+typedef struct {
+  child_api_t api;
+  ant_value_t stdio;
+  const char *run_entry;
+} child_spawn_request_t;
+
+typedef struct {
   ant_value_t error;
   ant_value_t status;
   ant_value_t signal;
@@ -81,6 +109,7 @@ struct child_process_s {
   uv_pipe_t stdin_pipe;
   uv_pipe_t stdout_pipe;
   uv_pipe_t stderr_pipe;
+  uv_timer_t timer;
   
   ant_value_t child_obj;
   ant_value_t stdin_obj;
@@ -89,8 +118,10 @@ struct child_process_s {
   ant_value_t promise;
   ant_value_t exec_callback;
   ant_value_t exec_command;
-  ant_value_t exec_spawn_error;
+  ant_value_t exec_error;
   ant_value_t spawnargs;
+  ant_value_t abort_signal;
+  ant_value_t abort_listener;
   
   child_stream_ctx_t *stdin_ctx;
   child_stream_ctx_t *stdout_ctx;
@@ -105,17 +136,19 @@ struct child_process_s {
   char *stdout_buf;
   char *stderr_buf;
   char *spawn_file;
-  char *cwd;
   
   size_t stdout_len;
   size_t stdout_cap;
   size_t stderr_len;
   size_t stderr_cap;
+  size_t stdout_room;
+  size_t stderr_room;
   int64_t exit_code;
   
   int term_signal;
   int pending_closes;
   int spawn_error;
+  int kill_signal;
   
   char output_encoding[SYNC_ENCODING_CAP];
   stdio_mode_t stdio_modes[3];
@@ -133,6 +166,8 @@ struct child_process_s {
   bool keep_alive: 1;
   bool end_stdin_when_writes_finish: 1;
   bool suppress_stdin_errors: 1;
+  bool is_exec: 1;
+  bool timer_open: 1;
 };
 
 static constexpr uint32_t CHILD_PROCESS_NATIVE_TAG = Ant_NativeTag("CPRC");
@@ -146,6 +181,7 @@ static inline child_stream_ctx_t *get_child_stream_ctx(ant_value_t obj) {
   return (child_stream_ctx_t *)js_get_native(obj, CHILD_STREAM_NATIVE_TAG);
 }
 
+void child_options_free(child_options_t *opts);
 void child_free_env(char **env);
 void child_free_args(char **args, int count);
 void child_stdio_spec_init(stdio_spec_t *spec);
@@ -155,6 +191,11 @@ void child_sync_outcome_init(sync_outcome_t *o);
 void try_free_child(child_process_t *cp);
 void close_child_pipe(child_process_t *cp, child_stream_kind_t kind, bool stop_read);
 void child_env_set(char ***env, const char *key, const char *value);
+
+int child_send_signal(child_process_t *cp, int signal);
+void child_exec_overflow(child_process_t *cp, child_stream_kind_t kind);
+void child_start_timeout(child_process_t *cp, uint64_t timeout_ms);
+void child_watch_abort(child_process_t *cp, ant_value_t signal);
 
 char **child_parse_env(ant_t *js, ant_value_t env_obj);
 char **child_parse_args(ant_t *js, ant_value_t arr, int *count);
@@ -168,6 +209,8 @@ ant_value_t child_end_impl(child_process_t *cp);
 ant_value_t child_spawnargs_value(ant_t *js, char *const *argv);
 ant_value_t child_write_impl(ant_t *js, child_process_t *cp, ant_value_t data_arg, ant_value_t callback);
 ant_value_t child_process_options_arg(ant_args_t);
+ant_value_t child_parse_signal(ant_t *js, ant_value_t value, int *out);
+ant_value_t child_parse_options(ant_t *js, ant_value_t options, child_options_t *opts);
 ant_value_t child_parse_stdio_option(ant_t *js, ant_value_t stdio_val, stdio_spec_t *spec, bool allow_ipc);
 ant_value_t child_sync_make_output(ant_t *js, const char *bytes, size_t len, const char *encoding);
 ant_value_t child_sync_take_output(ant_t *js, ArrayBufferData **block, size_t len, const char *encoding);
@@ -188,6 +231,11 @@ void child_set_stdio_array(ant_t *js, child_process_t *cp, stdio_spec_t *spec);
 void child_stream_alloc(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf);
 void child_stream_on_stdout_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
 void child_stream_on_stderr_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
+
+ant_value_t child_spawn(
+  ant_t *js, ant_value_t command, ant_value_t argv,
+  ant_value_t options_arg, const child_spawn_request_t *request
+);
 
 ant_value_t child_builtin_spawn(ant_params_t);
 ant_value_t child_builtin_fork(ant_params_t);

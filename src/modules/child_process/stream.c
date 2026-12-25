@@ -77,8 +77,14 @@ static void on_child_read(
   size_t *acc_cap = is_stdout ? &cp->stdout_cap : &cp->stderr_cap;
   ant_value_t obj = child_stream_obj(cp, kind);
   bool in_place = *acc_len < *acc_cap && buf->base == *acc + *acc_len;
+  bool overflow = false;
 
   if (nread > 0) {
+    size_t *room = is_stdout ? &cp->stdout_room : &cp->stderr_room;
+    overflow = (size_t)nread > *room;
+    if (overflow) nread = (ssize_t)*room;
+    *room -= (size_t)nread;
+
     if (in_place) *acc_len += (size_t)nread;
     else if (cp->collect_output && *acc_len + nread > *acc_cap) {
       size_t new_cap = *acc_cap == 0 ? 4096 : *acc_cap * 2;
@@ -94,7 +100,7 @@ static void on_child_read(
       *acc_len += nread;
     }
 
-    if (vtype(obj) == kTypeObject && child_stream_has_reader(cp, obj)) {
+    if (nread > 0 && vtype(obj) == kTypeObject && child_stream_has_reader(cp, obj)) {
       ant_value_t chunk = make_buffer_chunk(cp->js, buf->base, (size_t)nread);
       if (is_err(chunk)) {
         GC_ROOT_SAVE(root_mark, cp->js);
@@ -122,6 +128,11 @@ static void on_child_read(
   }
 
   if (!in_place) free(buf->base);
+
+  if (overflow) {
+    child_exec_overflow(cp, kind);
+    return;
+  }
 
   if (nread < 0) {
     if (nread != UV_EOF) {

@@ -5,7 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <math.h>
+#include <signal.h>
 
+#include "modules/fs.h"
 #include "modules/net.h"
 #include "modules/process.h"
 #include "child_process_internal.h"
@@ -24,18 +27,22 @@ char **child_parse_args(ant_t *js, ant_value_t arr, int *count) {
     char idx[16];
     snprintf(idx, sizeof(idx), "%d", i);
     ant_value_t val = js_get(js, arr, idx);
-    if (vtype(val) == kTypeString) {
-      size_t arg_len;
-      char *arg = js_getstr(js, val, &arg_len);
-      if (arg && memchr(arg, '\0', arg_len)) {
-        for (int j = 0; j < i; j++) free(args[j]);
-        free(args);
-        *count = -1;
-        js_mkerr_typed(js, JS_ERR_TYPE, "Child process arguments cannot contain NUL bytes");
-        return NULL;
-      }
-      args[i] = strndup(arg, arg_len);
-    } else args[i] = strdup("");
+    if (vtype(val) == kTypeSymbol) val = js_mkerr_typed(js, JS_ERR_TYPE, "Cannot convert a Symbol value to a string");
+    else if (!is_err(val) && vtype(val) != kTypeString) val = js_tostring_val(js, val);
+
+    size_t arg_len = 0;
+    char *arg = is_err(val) ? NULL : js_getstr(js, val, &arg_len);
+    if (arg && memchr(arg, '\0', arg_len)) {
+      js_mkerr_typed(js, JS_ERR_TYPE, "Child process arguments cannot contain NUL bytes");
+      arg = NULL;
+    }
+
+    if (!arg) {
+      child_free_args(args, i);
+      *count = -1;
+      return NULL;
+    }
+    args[i] = strndup(arg, arg_len);
   }
   
   args[len] = NULL;
@@ -54,6 +61,186 @@ ant_value_t child_process_options_arg(ant_args_t) {
   if (nargs >= 3 && is_special_object(args[2])) return args[2];
   if (nargs >= 2 && !js_is_array(args[1]) && is_special_object(args[1])) return args[1];
   return Ant_Value_Undefined;
+}
+
+void child_options_free(child_options_t *opts) {
+  free(opts->cwd);
+  free(opts->shell);
+  free(opts->argv0);
+  *opts = (child_options_t){0};
+}
+
+static bool option_missing(ant_value_t value) {
+  return is_undefined(value) || is_null(value);
+}
+
+static ant_value_t option_string(ant_t *js, ant_value_t value, char **out) {
+  size_t len = 0;
+  const char *str = js_getstr(js, value, &len);
+  if (str && memchr(str, '\0', len))
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Child process options cannot contain NUL bytes");
+
+  *out = str ? strndup(str, len) : NULL;
+  return *out ? Ant_Value_Undefined : Ant_Error_CreateOutOfMemory(js);
+}
+
+static ant_value_t option_flag(
+  ant_t *js, ant_value_t options, const char *key, const char *name, unsigned int flag, child_options_t *opts
+) {
+  ant_value_t value = js_get(js, options, key);
+  if (is_err(value) || option_missing(value)) return value;
+  if (vtype(value) != kTypeBool) return Ant_Error_CreateInvalidArgType(js, name, "of type boolean", value);
+  if (value == Ant_Value_True) opts->flags |= flag;
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t option_int32(ant_t *js, ant_value_t options, const char *key, const char *name, int32_t *out, bool *set) {
+  *set = false;
+  ant_value_t value = js_get(js, options, key);
+  if (is_err(value) || option_missing(value)) return value;
+
+  double number = vtype(value) == kTypeNumber ? Ant_Value_AsNumberUnchecked(value) : (double)NAN;
+  if (!(number >= INT32_MIN && number <= INT32_MAX) || number != floor(number))
+    return Ant_Error_CreateInvalidArgType(js, name, "int32", value);
+
+  *out = (int32_t)number;
+  *set = true;
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t unknown_signal_error(ant_t *js, ant_value_t value) {
+  ant_value_t text = js_tostring_val(js, value);
+  if (is_err(text)) return text;
+
+  size_t len = 0;
+  const char *name = js_getstr(js, text, &len);
+  ant_value_t props = Ant_Object_CreateBare(js);
+  js_set(js, props, "code", js_mkstr(js, "ERR_UNKNOWN_SIGNAL", 18));
+  return js_mkerr_props(js, JS_ERR_TYPE, props, "Unknown signal: %.*s", (int)len, name ? name : "");
+}
+
+ant_value_t child_parse_signal(ant_t *js, ant_value_t value, int *out) {
+  if (is_err(value) || option_missing(value)) return value;
+
+  if (vtype(value) == kTypeNumber) {
+    double number = Ant_Value_AsNumberUnchecked(value);
+    bool known = number > 0 && number < 256 && number == floor(number) && process_signal_name((int)number);
+    if (!known) return unknown_signal_error(js, value);
+    *out = (int)number;
+    return Ant_Value_Undefined;
+  }
+
+  if (vtype(value) != kTypeString)
+    return Ant_Error_CreateInvalidArgType(js, "options.killSignal", "one of type string or number", value);
+
+  size_t len = 0;
+  const char *str = js_getstr(js, value, &len);
+  char name[32] = "";
+  if (str && len < sizeof(name))
+    for (size_t i = 0; i < len; i++) name[i] = str[i] >= 'a' && str[i] <= 'z' ? (char)(str[i] - 'a' + 'A') : str[i];
+
+  int signal = process_signal_number(name);
+  if (signal <= 0) return unknown_signal_error(js, value);
+  *out = signal;
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t parse_cwd_option(ant_t *js, ant_value_t options, child_options_t *opts) {
+  ant_value_t value = js_get(js, options, "cwd");
+  if (is_err(value) || option_missing(value)) return value;
+
+  ant_value_t path = Ant_FS_CoercePath(js, value);
+  if (is_err(path)) return path;
+  if (vtype(path) != kTypeString)
+    return Ant_Error_CreateInvalidArgType(js, "options.cwd", "of type string or an instance of Buffer or URL", value);
+  return option_string(js, path, &opts->cwd);
+}
+
+static ant_value_t parse_shell_option(ant_t *js, ant_value_t options, child_options_t *opts) {
+  ant_value_t value = js_get(js, options, "shell");
+  if (is_err(value) || option_missing(value) || value == Ant_Value_False) return value;
+
+  opts->use_shell = true;
+  if (value == Ant_Value_True) return value;
+  if (vtype(value) != kTypeString)
+    return Ant_Error_CreateInvalidArgType(js, "options.shell", "one of type boolean or string", value);
+
+  size_t len = 0;
+  js_getstr(js, value, &len);
+  opts->use_shell = len > 0;
+  return len > 0 ? option_string(js, value, &opts->shell) : value;
+}
+
+static ant_value_t parse_limit_options(ant_t *js, ant_value_t options, child_options_t *opts) {
+  ant_value_t timeout = js_get(js, options, "timeout");
+  if (is_err(timeout)) return timeout;
+  if (!option_missing(timeout)) {
+    double ms = vtype(timeout) == kTypeNumber ? Ant_Value_AsNumberUnchecked(timeout) : (double)NAN;
+    if (!(ms >= 0 && ms <= 9007199254740991.0) || ms != floor(ms))
+      return Ant_Error_CreateOutOfRange(js, "timeout", "an unsigned integer", timeout);
+    opts->timeout_ms = (uint64_t)ms;
+  }
+
+  ant_value_t max_buffer = js_get(js, options, "maxBuffer");
+  if (is_err(max_buffer)) return max_buffer;
+  if (!option_missing(max_buffer)) {
+    double bytes = vtype(max_buffer) == kTypeNumber ? Ant_Value_AsNumberUnchecked(max_buffer) : (double)NAN;
+    if (!(bytes >= 0)) return Ant_Error_CreateOutOfRange(js, "options.maxBuffer", "a positive number", max_buffer);
+    opts->max_buffer = bytes >= (double)SIZE_MAX ? SIZE_MAX : (size_t)bytes;
+  }
+
+  return child_parse_signal(js, js_get(js, options, "killSignal"), &opts->kill_signal);
+}
+
+ant_value_t child_parse_options(ant_t *js, ant_value_t options, child_options_t *opts) {
+  *opts = (child_options_t){
+    .max_buffer = CHILD_MAX_BUFFER_DEFAULT,
+    .kill_signal = SIGTERM,
+  };
+  if (!is_special_object(options)) return Ant_Value_Undefined;
+
+  ant_value_t err = parse_cwd_option(js, options, opts);
+  if (is_err(err)) return err;
+
+  static const struct { const char *key; const char *name; unsigned int flag; } flags[] = {
+    { "detached",                 "options.detached",                 UV_PROCESS_DETACHED },
+    { "windowsHide",              "options.windowsHide",              UV_PROCESS_WINDOWS_HIDE },
+    { "windowsVerbatimArguments", "options.windowsVerbatimArguments", UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS },
+  };
+
+  for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+    err = option_flag(js, options, flags[i].key, flags[i].name, flags[i].flag, opts);
+    if (is_err(err)) return err;
+  }
+
+  int32_t id = 0;
+  bool set = false;
+  err = option_int32(js, options, "uid", "options.uid", &id, &set);
+  if (is_err(err)) return err;
+  if (set) {
+    opts->uid = (uv_uid_t)id;
+    opts->flags |= UV_PROCESS_SETUID;
+  }
+
+  err = option_int32(js, options, "gid", "options.gid", &id, &set);
+  if (is_err(err)) return err;
+  if (set) {
+    opts->gid = (uv_gid_t)id;
+    opts->flags |= UV_PROCESS_SETGID;
+  }
+
+  err = parse_shell_option(js, options, opts);
+  if (is_err(err)) return err;
+
+  ant_value_t argv0 = js_get(js, options, "argv0");
+  if (is_err(argv0)) return argv0;
+  if (!option_missing(argv0)) {
+    if (vtype(argv0) != kTypeString) return Ant_Error_CreateInvalidArgType(js, "options.argv0", "of type string", argv0);
+    err = option_string(js, argv0, &opts->argv0);
+    if (is_err(err)) return err;
+  }
+
+  return parse_limit_options(js, options, opts);
 }
 
 char **child_parse_env(ant_t *js, ant_value_t env_obj) {

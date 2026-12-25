@@ -47,6 +47,8 @@ int ant_process_stage_spawn(
   options.env = spec->env;
   options.cwd = spec->cwd;
   options.flags = spec->flags;
+  options.uid = spec->uid;
+  options.gid = spec->gid;
   options.stdio = spec->stdio;
   options.stdio_count = spec->stdio_count;
 

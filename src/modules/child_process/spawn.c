@@ -9,6 +9,7 @@
 #include "list.h"
 #include "utils.h"
 
+#include "modules/abort.h"
 #include "modules/fs.h"
 #include "modules/ipc.h"
 #include "modules/microtasks.h"
@@ -75,15 +76,28 @@ static void child_ipc_disconnected(void *owner) {
   else child_check_completion(cp);
 }
 
-typedef struct {
-  ant_value_t stdio;
-  const char *run_entry;
-} child_spawn_extra_t;
+// Node reports these through the "error" event and throws every other spawn error.
+static bool spawn_error_is_async(int code) {
+  return code == UV_EACCES || code == UV_EAGAIN || code == UV_EMFILE || code == UV_ENFILE || code == UV_ENOENT;
+}
 
-static ant_value_t child_spawn(
+ant_value_t child_spawn(
   ant_t *js, ant_value_t command, ant_value_t argv,
-  ant_value_t options_arg, const child_spawn_extra_t *extra
+  ant_value_t options_arg, const child_spawn_request_t *request
 ) {
+  bool is_exec = request->api == CHILD_API_EXEC || request->api == CHILD_API_EXEC_FILE;
+  bool has_options = is_special_object(options_arg);
+
+  child_options_t opts;
+  defer child_options_free(&opts);
+  ant_value_t parsed = child_parse_options(js, options_arg, &opts);
+  if (is_err(parsed)) return parsed;
+
+  ant_value_t signal = has_options ? js_get(js, options_arg, "signal") : Ant_Value_Undefined;
+  if (is_err(signal)) return signal;
+  if (!is_undefined(signal) && !abort_signal_is_signal(signal))
+    return Ant_Error_CreateInvalidArgType(js, "options.signal", "an instance of AbortSignal", signal);
+
   size_t cmd_len;
   char *cmd = js_getstr(js, command, &cmd_len);
   if (cmd && memchr(cmd, '\0', cmd_len))
@@ -92,12 +106,10 @@ static ant_value_t child_spawn(
   
   char **spawn_args = NULL;
   int spawn_argc = 0;
-  char *cwd = NULL;
   char **env = NULL;
   
-  bool use_shell = false;
-  bool detached = false;
-  bool has_options = is_special_object(options_arg);
+  bool use_shell = request->api == CHILD_API_EXEC || (request->api != CHILD_API_FORK && opts.use_shell);
+  const char *shell = opts.shell ? opts.shell : "/bin/sh";
   
   if (js_is_array(argv)) spawn_args = child_parse_args(js, argv, &spawn_argc);
   if (spawn_argc < 0) {
@@ -109,7 +121,11 @@ static ant_value_t child_spawn(
   child_stdio_spec_init(&stdio_spec);
   defer child_stdio_spec_free(&stdio_spec);
 
-  ant_value_t stdio_val = extra ? extra->stdio : has_options ? js_get(js, options_arg, "stdio") : Ant_Value_Undefined;
+  if (request->api == CHILD_API_EXEC) stdio_spec.standard[CHILD_STREAM_STDIN].mode = STDIO_IGNORE;
+  ant_value_t stdio_val = request->stdio;
+  if ((request->api == CHILD_API_SPAWN || request->api == CHILD_API_EXEC_FILE) && has_options)
+    stdio_val = js_get(js, options_arg, "stdio");
+
   ant_value_t stdio_result = child_parse_stdio_option(js, stdio_val, &stdio_spec, true);
   if (is_err(stdio_result)) {
     free(cmd_str);
@@ -127,25 +143,9 @@ static ant_value_t child_spawn(
     }
   }
   
-  if (has_options) {
-    ant_value_t cwd_val = js_get(js, options_arg, "cwd");
-    if (vtype(cwd_val) == kTypeString) {
-      size_t cwd_len;
-      char *cwd_str = js_getstr(js, cwd_val, &cwd_len);
-      cwd = strndup(cwd_str, cwd_len);
-    }
-    
-    ant_value_t shell_val = js_get(js, options_arg, "shell");
-    use_shell = !extra && js_truthy(js, shell_val);
-    
-    ant_value_t detached_val = js_get(js, options_arg, "detached");
-    detached = js_truthy(js, detached_val);
+  if (has_options) env = child_parse_env(js, js_get(js, options_arg, "env"));
 
-    ant_value_t env_val = js_get(js, options_arg, "env");
-    env = child_parse_env(js, env_val);
-  }
-
-  const char *run_entry = extra ? extra->run_entry : NULL;
+  const char *run_entry = request->run_entry;
   if (stdio_spec.ipc >= 0 || run_entry) {
     if (!env) env = process_env_snapshot(js);
     if (env && stdio_spec.ipc >= 0) {
@@ -168,18 +168,21 @@ static ant_value_t child_spawn(
     free(cmd_str);
     child_free_args(spawn_args, spawn_argc);
     child_free_env(env);
-    if (cwd) free(cwd);
     return Ant_Error_CreateOutOfMemory(js);
   }
   
   cp->js = js;
   cp->use_shell = use_shell;
-  cp->cwd = cwd;
+  cp->is_exec = is_exec;
+  cp->stdout_room = cp->stderr_room = is_exec ? opts.max_buffer : SIZE_MAX;
+  cp->kill_signal = opts.kill_signal;
   cp->promise = Ant_Value_Undefined;
   cp->exec_callback = Ant_Value_Undefined;
   cp->exec_command = Ant_Value_Undefined;
-  cp->exec_spawn_error = Ant_Value_Undefined;
+  cp->exec_error = Ant_Value_Undefined;
   cp->spawnargs = Ant_Value_Undefined;
+  cp->abort_signal = Ant_Value_Undefined;
+  cp->abort_listener = Ant_Value_Undefined;
   cp->keep_alive = true;
   
   for (int i = 0; i < CHILD_STDIO_STANDARD; i++) cp->stdio_modes[i] = stdio_spec.standard[i].mode;
@@ -217,7 +220,7 @@ static ant_value_t child_spawn(
   
   if (use_shell) {
     final_args = calloc(4, sizeof(char *));
-    final_args[0] = strdup("/bin/sh");
+    final_args[0] = strdup(opts.argv0 ? opts.argv0 : shell);
     final_args[1] = strdup("-c");
     
     size_t total_len = cmd_len + 1;
@@ -235,11 +238,11 @@ static ant_value_t child_spawn(
     final_argc = 3;
     
     free(cmd_str);
-    cmd_str = strdup("/bin/sh");
+    cmd_str = strdup(shell);
   } else {
     final_argc = spawn_argc + 1;
     final_args = calloc(final_argc + 1, sizeof(char *));
-    final_args[0] = cmd_str;
+    final_args[0] = strdup(opts.argv0 ? opts.argv0 : cmd_str);
     for (int i = 0; i < spawn_argc; i++) {
       final_args[i + 1] = spawn_args ? spawn_args[i] : NULL;
     }
@@ -250,11 +253,13 @@ static ant_value_t child_spawn(
   
   ant_process_spawn_spec_t spec = {
     .loop = js->loop,
-    .file = final_args[0],
+    .file = cmd_str,
     .args = final_args,
     .env = env,
-    .cwd = cwd,
-    .flags = detached ? UV_PROCESS_DETACHED : 0,
+    .cwd = opts.cwd,
+    .flags = opts.flags,
+    .uid = opts.uid,
+    .gid = opts.gid,
     .stdio = stdio,
     .stdio_count = stdio_spec.count,
   };
@@ -276,6 +281,7 @@ static ant_value_t child_spawn(
     } free(final_args);
   }
   
+  free(cmd_str);
   child_free_args(spawn_args, spawn_argc);
   child_free_env(env);
 
@@ -291,9 +297,17 @@ static ant_value_t child_spawn(
     }
 
     Ant_List_Insert(&js->active_children, cp);
+    child_stdio_close_pairs(&stdio_spec);
+
+    if (!spawn_error_is_async(r)) {
+      cp->exited = true;
+      cp->close_emitted = true;
+      try_free_child(cp);
+      return js_throw(js, child_syscall_error(js, r, "spawn", NULL));
+    }
+
     ant_value_t child_obj = child_create_object(js, cp);
     if (is_err(child_obj)) return child_obj;
-    child_stdio_close_pairs(&stdio_spec);
     if (stdio_spec.count > CHILD_STDIO_STANDARD) child_set_stdio_array(js, cp, &stdio_spec);
     js_set(js, cp->child_obj, "pid", Ant_Value_Undefined);
     if (stdio_spec.ipc >= 0) Ant_IPC_InstallClosed(js, cp->child_obj);
@@ -325,6 +339,8 @@ static ant_value_t child_spawn(
     eventemitter_set_listener_change_hook(js, cp->child_obj, child_listener_change, NULL);
   }
   child_schedule_spawn_result(js, cp);
+  child_start_timeout(cp, opts.timeout_ms);
+  child_watch_abort(cp, signal);
 
   return cp->child_obj;
 }
@@ -333,7 +349,8 @@ ant_value_t child_builtin_spawn(ant_params_t) {
   if (nargs < 1) return js_mkerr(js, "spawn() requires a command");
   if (vtype(args[0]) != kTypeString) return js_mkerr(js, "Command must be a string");
   ant_value_t argv = nargs >= 2 && js_is_array(args[1]) ? args[1] : Ant_Value_Undefined;
-  return child_spawn(js, args[0], argv, child_process_options_arg(args, nargs), NULL);
+  child_spawn_request_t request = { .api = CHILD_API_SPAWN, .stdio = Ant_Value_Undefined };
+  return child_spawn(js, args[0], argv, child_process_options_arg(args, nargs), &request);
 }
 
 static void fork_push_all(ant_t *js, ant_value_t out, ant_value_t arr) {
@@ -456,8 +473,8 @@ ant_value_t child_builtin_fork(ant_params_t) {
   char *run_entry = bundled ? strndup(path, path_len) : NULL;
   if (bundled && !run_entry) return Ant_Error_CreateOutOfMemory(js);
 
-  child_spawn_extra_t extra = { .stdio = stdio, .run_entry = run_entry };
-  ant_value_t result = child_spawn(js, exec_path, argv, options, &extra);
+  child_spawn_request_t request = { .api = CHILD_API_FORK, .stdio = stdio, .run_entry = run_entry };
+  ant_value_t result = child_spawn(js, exec_path, argv, options, &request);
 
   free(run_entry);
   return result;
