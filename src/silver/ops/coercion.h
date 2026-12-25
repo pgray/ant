@@ -2,30 +2,10 @@
 
 #include "modules/object.h"
 #include <string.h>
+#include "esm/exports.h"
 #include "esm/loader.h"
 #include "silver/call.h"
 #include "modules/vm.h"
-
-static inline ant_value_t sv_module_export_to_ns(
-  ant_t *js, ant_value_t module_ns, const char *name, size_t len, ant_value_t value
-) {
-  if (vtype(module_ns) != kTypeObject)
-    return js_mkerr_typed(js, JS_ERR_SYNTAX, "export used outside module");
-
-  ant_value_t set_res = setprop_cstr_attrs(js, module_ns, name, len, value, ANT_PROP_ATTR_ENUMERABLE);
-  if (is_err(set_res)) return set_res;
-
-  if (len == 7 && memcmp(name, "default", 7) == 0)
-    js_set_slot_wb(js, module_ns, SLOT_DEFAULT, value);
-
-  return Ant_Value_FromNumber(0);
-}
-
-static inline ant_value_t sv_module_export_cstr(
-  ant_t *js, const char *name, size_t len, ant_value_t value
-) {
-  return sv_module_export_to_ns(js, js_module_eval_active_ns(js), name, len, value);
-}
 
 static inline ant_value_t sv_export_target_ns_from_func_obj(ant_t *js, ant_value_t func_obj) {
   if (is_object_type(func_obj)) {
@@ -133,31 +113,11 @@ static inline ant_value_t sv_op_import(sv_vm_t *vm, ant_t *js, sv_frame_t *frame
   return promise;
 }
 
-static inline ant_value_t sv_op_import_sync(sv_vm_t *vm, ant_t *js) {
-  ant_value_t specifier = vm->stack[--vm->sp];
-  ant_value_t result = js_esm_import_sync(js, specifier);
+static inline ant_value_t sv_op_import_sync(sv_vm_t *vm, ant_t *js, const sv_atom_t *type) {
+  ant_value_t result = js_esm_import_declared(js, vm->stack[vm->sp - 1], type);
+  vm->sp--;
   if (!is_err(result)) vm->stack[vm->sp++] = result;
   return result;
-}
-
-static inline ant_value_t sv_op_import_sync_type(sv_vm_t *vm, ant_t *js, sv_func_t *func, uint8_t *ip) {
-  sv_atom_t *type = &func->atoms[sv_get_u32(ip + 1)];
-  ant_value_t specifier = vm->stack[--vm->sp];
-  ant_value_t result = js_esm_import_sync_typed(js, specifier, type->str, type->len);
-  if (!is_err(result)) vm->stack[vm->sp++] = result;
-  return result;
-}
-
-static inline ant_value_t sv_import_default_value(ant_value_t ns) {
-  if (vtype(ns) == kTypeObject) {
-    ant_value_t slot_val = js_get_slot(ns, SLOT_DEFAULT);
-    if (vtype(slot_val) != kTypeUndefined) return slot_val;
-  }
-  return ns;
-}
-
-static inline void sv_op_import_default(sv_vm_t *vm, ant_t *js) {
-  vm->stack[vm->sp - 1] = sv_import_default_value(vm->stack[vm->sp - 1]);
 }
 
 static inline bool sv_module_namespace_has_export(
@@ -186,6 +146,11 @@ static inline ant_value_t sv_import_named_value(
   ant_t *js, ant_value_t ns, const char *name, uint32_t len
 ) {
   if (vtype(ns) == kTypeObject && !is_proxy(js_as_obj(ns))) {
+    const ant_object_t *ptr = js_obj_ptr(ns);
+    int32_t slot = ptr->shape ? ant_shape_lookup_interned(ptr->shape, name) : -1;
+    if (slot >= 0 && !ant_shape_prop_at(ptr->shape, (uint32_t)slot)->has_getter)
+      return ant_object_prop_get_unchecked(ptr, (uint32_t)slot);
+
     ant_value_t value = js_get(js, ns, name);
     if (vtype(value) != kTypeUndefined) return value;
     if (
@@ -201,6 +166,21 @@ static inline ant_value_t sv_import_named_value(
   ) return sv_missing_named_export_error(js, ns, name, len);
 
   return js_get(js, ns, name);
+}
+
+// Built-in and host namespaces without a default export stand in for it themselves.
+static inline ant_value_t sv_import_default_value(ant_t *js, ant_value_t ns) {
+  if (vtype(ns) != kTypeObject) return ns;
+  ant_value_t value = js_get_slot(ns, SLOT_DEFAULT);
+  if (vtype(value) != kTypeUndefined) return value;
+  if (!js_is_namespace_object(ns) || !is_object_type(js_get_slot(ns, SLOT_MODULE_CTX))) return ns;
+  return sv_import_named_value(js, ns, "default", 7);
+}
+
+static inline ant_value_t sv_op_import_default(sv_vm_t *vm, ant_t *js) {
+  ant_value_t value = sv_import_default_value(js, vm->stack[vm->sp - 1]);
+  if (!is_err(value)) vm->stack[vm->sp - 1] = value;
+  return value;
 }
 
 static inline ant_value_t sv_op_import_named(
@@ -232,36 +212,10 @@ static inline ant_value_t sv_op_export(
   sv_atom_t *a = &func->atoms[atom_idx];
   
   ant_value_t ns = sv_export_target_ns(js, frame ? frame->callee : Ant_Value_Undefined);
-  ant_value_t result = sv_module_export_to_ns(js, ns, a->str, a->len, value);
+  ant_value_t result = esm_export_value(js, ns, a->str, a->len, value);
   
   vm->sp--;
   return result;
-}
-
-static inline ant_value_t sv_op_export_all(sv_vm_t *vm, ant_t *js) {
-  ant_value_t ns = vm->stack[vm->sp - 1];
-  if (vtype(ns) != kTypeObject) {
-    vm->sp--;
-    return js_mkerr_typed(js, JS_ERR_SYNTAX, "Cannot re-export from non-object module");
-  }
-
-  ant_iter_t iter = js_prop_iter_begin(js, ns);
-  const char *key = NULL;
-  
-  size_t key_len = 0;
-  ant_value_t value = Ant_Value_Undefined;
-
-  while (js_prop_iter_next(&iter, &key, &key_len, &value)) {
-    if (esm_export_star_skips(js, key, key_len)) continue;
-    ant_value_t export_res = sv_module_export_cstr(js, key, key_len, value);
-    if (is_err(export_res)) { js_prop_iter_end(&iter); vm->sp--; return export_res; }
-  }
-  
-  js_prop_iter_end(&iter);
-  esm_export_star_finish(js);
-  vm->sp--;
-  
-  return Ant_Value_FromNumber(0);
 }
 
 static inline ant_object_t *sv_with_proto_ptr(ant_object_t *base_ptr) {

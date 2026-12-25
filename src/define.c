@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esm/exports.h"
 #include "gc.h"
 #include "shapes.h"
 #include "stringify.h"
@@ -793,7 +794,11 @@ static __attribute__((noinline)) bool define_namespace_export(
 ) {
   const ant_object_t *ptr = e->ptr;
   if (!e->found || t->sym_key || !ptr || !e->has_meta || e->meta.writable || e->meta.configurable) return false;
-  if (e->meta.has_getter || e->meta.has_setter || !js_is_sealed_namespace(t->as_obj, ptr)) return false;
+  if (!js_is_sealed_namespace(t->as_obj, ptr)) return false;
+
+  *result = esm_check_initialized(js, t->as_obj, intern_string(js, t->str, (size_t)t->len));
+  if (is_err(*result)) return true;
+  if (e->meta.has_getter || e->meta.has_setter) return false;
 
   bool compatible =
     !d->has_get && !d->has_set &&

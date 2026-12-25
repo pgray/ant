@@ -744,13 +744,28 @@ static void hoist_one_func(sv_compiler_t *c, sv_ast_t *node) {
   int local = resolve_local(c, ast_str(node), ast_len(node));
   int spill = resolve_spill(c, ast_str(node), ast_len(node));
   if (spill >= 0 && (local < 0 || c->locals[local].depth < c->spills[spill].depth)) emit_spill_define(c, spill);
-  else emit_put_local(c, local);
+  else {
+    emit_put_local(c, local);
+    emit_local_export_writes(c, local);
+  }
+}
+
+static bool is_anonymous_default_function(const sv_ast_t *node) {
+  const sv_ast_t *fn = ast_left(node);
+  return (node->flags & EX_DEFAULT) && fn->type == N_FUNC && !ast_str(fn) && !(fn->flags & (FN_ARROW | FN_PAREN));
 }
 
 void hoist_func_decls(sv_compiler_t *c, const sv_ast_list_t *stmts) {
   for (int i = 0; i < stmts->count; i++) {
     sv_ast_t *node = stmts->items[i];
-    if (node && node->type == N_EXPORT) node = ast_left(node);
+    if (node && node->type == N_EXPORT && ast_left(node)) {
+      if (is_anonymous_default_function(node)) {
+        compile_expr_with_inferred_name(c, ast_left(node), "default", 7);
+        emit_atom_op(c, OP_EXPORT, "default", 7);
+        continue;
+      }
+      node = ast_left(node);
+    }
     sv_ast_t *func = function_declaration(node);
     if (func) hoist_one_func(c, func);
   }

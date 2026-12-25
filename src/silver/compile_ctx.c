@@ -170,7 +170,6 @@ void sv_compile_ctx_cleanup(sv_compiler_t *ctx) {
   ctx_free(ctx->unwind_marks);
   ctx_free(ctx->srcpos);
   ctx_free(ctx->slot_types);
-  ctx_free(ctx->deferred_exports);
   ctx_free(ctx->using_cleanups);
   ctx_free(ctx->shaped_sites);
   ctx_free(ctx->shaped_keys);

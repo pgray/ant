@@ -1,6 +1,7 @@
 #include <compat.h> // IWYU pragma: keep
 #include <string.h>
 
+#include "esm/exports.h"
 #include "utf8.h"
 #include "cfunc.h"
 #include "arrays.h"
@@ -848,7 +849,10 @@ static inline __attribute__((always_inline)) ant_value_t set_with_receiver_fast_
   int32_t own_slot = interned ? ant_shape_lookup_interned(own_ptr->shape, interned) : -1;
   if (own_slot >= 0) {
     if ((uint32_t)own_slot >= own_ptr->prop_count) return T_EMPTY;
-    if (!own_writable_data_slot(own_ptr, own_slot)) return Ant_Value_False;
+    if (!own_writable_data_slot(own_ptr, own_slot)) {
+      ant_value_t checked = js_is_sealed_namespace(own, own_ptr) ? esm_check_initialized(js, own, interned) : Ant_Value_Undefined;
+      return is_err(checked) ? checked : Ant_Value_False;
+    }
     store_own_data_slot(js, own_ptr, (uint32_t)own_slot, interned, value);
     return Ant_Value_True;
   }

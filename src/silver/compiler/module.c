@@ -38,6 +38,15 @@ void compile_module_static_declaration_prologue(sv_compiler_t *c, const sv_ast_l
   }
 }
 
+// Parks a module on a cycle once its functions exist, so that its peers can call them before it evaluates.
+void emit_module_instantiation_split(sv_compiler_t *c) {
+  emit_op(c, OP_UNDEF);
+  emit_op(c, OP_IMPORT_SYNC);
+  emit_op(c, OP_AWAIT);
+  emit_op(c, OP_POP);
+  c->is_tla = true;
+}
+
 bool should_emit_module_static_declarations(sv_compiler_t *c, sv_ast_t *body) {
   return c->mode == SV_COMPILE_MODULE &&
     c->enclosing && !c->enclosing->enclosing &&
@@ -52,6 +61,7 @@ static void emit_import_sync(sv_compiler_t *c, sv_ast_t *node) {
 void compile_import_decl(sv_compiler_t *c, sv_ast_t *node) {
   if (!ast_right(node)) return;
   bool repl_top = is_repl_top_level(c);
+  if (!repl_top && ast_argc(node) == 0) return;
 
   compile_expr(c, ast_right(node));
   emit_import_sync(c, node);
@@ -86,156 +96,29 @@ void compile_import_decl(sv_compiler_t *c, sv_ast_t *node) {
   }
 }
 
-void compile_export_emit(sv_compiler_t *c, const char *name, uint32_t len) {
-  mark_export_binding(c, name, len);
-  int local = resolve_local(c, name, len);
-  const sv_export_name_t *exports =
-    (local >= 0) ? c->locals[local].binding.exports : NULL;
-
-  emit_get_var(c, name, len);
-  if (!exports) {
-    emit_atom_op(c, OP_EXPORT, name, len);
-    return;
-  }
-
-  emit_export_writes_from_stack(c, exports);
-}
-
-static void defer_export(sv_compiler_t *c, const char *name, uint32_t len) {
-  if (c->deferred_export_count >= c->deferred_export_cap) {
-    sv_deferred_export_t *exports = Silver_Compiler_Grow(
-      c, c->deferred_exports, &c->deferred_export_cap, 
-      c->deferred_export_count + 1, 8, sizeof(sv_deferred_export_t));
-    if (!exports) return;
-    c->deferred_exports = exports;
-  }
-  c->deferred_exports[c->deferred_export_count++] =
-    (sv_deferred_export_t){ .name = name, .len = len };
-}
-
-static bool defer_export_binding(const sv_ast_t *binding, void *c) {
-  defer_export(c, ast_str(binding), ast_len(binding));
-  return true;
-}
-
-static void defer_export_pattern(sv_compiler_t *c, sv_ast_t *pat) {
-  sv_ast_each_binding(pat, defer_export_binding, c);
-}
-
-static bool compile_export_binding(const sv_ast_t *binding, void *c) {
-  compile_export_emit(c, ast_str(binding), ast_len(binding));
-  return true;
-}
-
-static void compile_export_pattern(sv_compiler_t *c, sv_ast_t *pat) {
-  sv_ast_each_binding(pat, compile_export_binding, c);
-}
-
-static bool export_clause_is_metadata_only(sv_compiler_t *c, sv_ast_t *spec) {
-  if (!spec || !ast_left(spec) || ast_left(spec)->type != N_IDENT) return false;
-  int local = resolve_local_at_depth(c, ast_str(ast_left(spec)), ast_len(ast_left(spec)), c->scope_depth);
-  if (local < 0) return false;
-  sv_local_t *loc = &c->locals[local];
-  return loc->is_tdz && loc->binding.import_kind == SV_IMPORT_BIND_NONE;
-}
-
-void compile_export_decl(sv_compiler_t *c, sv_ast_t *node) {
-  if (!node) return;
-
-  if (node->flags & EX_DEFAULT) {
-    if (ast_left(node)) compile_expr(c, ast_left(node));
-    else emit_op(c, OP_UNDEF);
-    emit_atom_op(c, OP_EXPORT, "default", 7);
-    return;
-  }
-
-  if ((node->flags & EX_DECL) && ast_left(node)) {
-    sv_ast_t *decl = ast_left(node);
-    if (decl->type == N_VAR) {
-      for (int i = 0; i < ast_argc(decl); i++) {
-        sv_ast_t *var = ast_arg(decl, i);
-        if (!var || var->type != N_VARDECL) continue;
-        mark_export_pattern(c, ast_left(var));
-      }
-      compile_var_decl(c, decl);
-      bool is_var = decl->var_kind == SV_VAR_VAR;
-      for (int i = 0; i < ast_argc(decl); i++) {
-        sv_ast_t *var = ast_arg(decl, i);
-        if (!var || var->type != N_VARDECL) continue;
-        if (is_var && c->mode == SV_COMPILE_MODULE)
-          defer_export_pattern(c, ast_left(var));
-        else
-          compile_export_pattern(c, ast_left(var));
-      }
-      return;
-    }
-
-    compile_stmt(c, decl);
-    if ((decl->type == N_FUNC || decl->type == N_CLASS) &&
-        ast_str(decl) && ast_len(decl) > 0) {
-      compile_export_emit(c, ast_str(decl), ast_len(decl));
-    }
-    return;
-  }
-
-  if ((node->flags & EX_STAR) && (node->flags & EX_FROM) && ast_right(node)) {
-    compile_expr(c, ast_right(node));
-    emit_import_sync(c, node);
-
-    if (node->flags & EX_NAMESPACE) {
-      if (ast_argc(node) > 0) {
-        sv_ast_t *spec = ast_arg(node, 0);
-        if (spec && spec->type == N_IMPORT_SPEC &&
-            ast_right(spec) && ast_right(spec)->type == N_IDENT) {
-          emit_atom_op(c, OP_EXPORT, ast_str(ast_right(spec)), ast_len(ast_right(spec)));
-          return;
-        }
-      }
-      emit_op(c, OP_POP);
-      return;
-    }
-
-    emit_op(c, OP_EXPORT_ALL);
-    return;
-  }
-
-  if (!(node->flags & EX_NAMED) || ast_argc(node) == 0) return;
-
-  int ns_local = -1;
-  if (node->flags & EX_FROM) {
-    if (!ast_right(node)) return;
-    compile_expr(c, ast_right(node));
-    emit_import_sync(c, node);
-    ns_local = add_local(c, "", 0, false, c->scope_depth);
-    emit_put_local(c, ns_local);
-  }
-
+static void check_export_clause(sv_compiler_t *c, sv_ast_t *node) {
   for (int i = 0; i < ast_argc(node); i++) {
-    sv_ast_t *spec = ast_arg(node, i);
-    if (!spec || spec->type != N_IMPORT_SPEC || !ast_left(spec) || !ast_right(spec) ||
-        ast_left(spec)->type != N_IDENT || ast_right(spec)->type != N_IDENT)
-      continue;
-
-    if (node->flags & EX_FROM) {
-      emit_get_local(c, ns_local);
-      if (ast_len(ast_left(spec)) == 7 && memcmp(ast_str(ast_left(spec)), "default", 7) == 0)
-        emit_op(c, OP_IMPORT_DEFAULT);
-      else
-        emit_atom_op(c, OP_IMPORT_NAMED, ast_str(ast_left(spec)), ast_len(ast_left(spec)));
-      emit_atom_op(c, OP_EXPORT, ast_str(ast_right(spec)), ast_len(ast_right(spec)));
-    } else {
-      if (
-        c->mode == SV_COMPILE_MODULE && c->enclosing && !c->enclosing->enclosing &&
-        resolve_local(c, ast_str(ast_left(spec)), ast_len(ast_left(spec))) < 0 &&
-        resolve_spill(c, ast_str(ast_left(spec)), ast_len(ast_left(spec))) < 0
-      ) {
-        js_mkerr_typed(c->js, JS_ERR_SYNTAX, "Export '%.*s' is not defined in module", (int)ast_len(ast_left(spec)), ast_str(ast_left(spec)));
-        return;
-      }
-      if (export_clause_is_metadata_only(c, spec))
-        continue;
-      emit_get_var(c, ast_str(ast_left(spec)), ast_len(ast_left(spec)));
-      emit_atom_op(c, OP_EXPORT, ast_str(ast_right(spec)), ast_len(ast_right(spec)));
-    }
+    sv_ast_t *local = ast_left(ast_arg(node, i));
+    if (resolve_local(c, ast_str(local), ast_len(local)) >= 0) continue;
+    js_mkerr_typed(c->js, JS_ERR_SYNTAX, "Export '%.*s' is not defined in module", (int)ast_len(local), ast_str(local));
+    return;
   }
+}
+
+static void compile_export_default(sv_compiler_t *c, sv_ast_t *node) {
+  sv_ast_t *value = ast_left(node);
+  bool declaration = !(value->flags & (FN_ARROW | FN_PAREN));
+  if (value->type == N_FUNC && declaration) return;
+
+  compile_expr_with_inferred_name(c, value, "default", 7);
+  if (value->type == N_CLASS && (value->flags & FN_CLASS_DECL) && ast_str(value)) emit_op(c, OP_POP);
+  else emit_atom_op(c, OP_EXPORT, "default", 7);
+}
+
+// The linker binds re-exports, and declarations export themselves when they initialize.
+void compile_export_decl(sv_compiler_t *c, sv_ast_t *node) {
+  if (node->flags & EX_FROM) return;
+  if (node->flags & EX_DEFAULT) compile_export_default(c, node);
+  else if (node->flags & EX_NAMED) check_export_clause(c, node);
+  else if (ast_left(node)->type != N_FUNC) compile_stmt(c, ast_left(node));
 }

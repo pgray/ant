@@ -14,10 +14,7 @@ void js_esm_cleanup_module_cache(ant_t *js) {}
 void ant_host_modules_destroy(ant_t *js) {}
 
 bool js_is_namespace_object(ant_value_t obj) { return false; }
-bool esm_export_star_skips(ant_t *js, const char *name, size_t len) { return false; }
-void esm_export_star_finish(ant_t *js) {}
 
-void esm_predeclare_exports(ant_t *js, sv_ast_t *program, ant_value_t ns) {}
 void emit_process_event(ant_t *js, const char *event_type, ant_value_t *args, int nargs) {}
 void process_exit_with(ant_t *js, int status) { exit(status); }
 uint32_t process_env_generation(void) { return 0; }
@@ -34,7 +31,11 @@ ant_value_t js_esm_import_sync(ant_t *js, ant_value_t specifier) {
   return js_mkerr_typed(js, JS_ERR_TYPE, "module imports are not available in @antjs.org/wasm");
 }
 
-ant_value_t js_esm_import_sync_typed(ant_t *js, ant_value_t specifier, const char *type, size_t type_len) {
+ant_value_t esm_export_value(ant_t *js, ant_value_t ns, const char *name, size_t len, ant_value_t value) {
+  return js_mkerr_typed(js, JS_ERR_SYNTAX, "export used outside module");
+}
+
+ant_value_t js_esm_import_declared(ant_t *js, ant_value_t specifier, const struct sv_atom *type) {
   return js_mkerr_typed(js, JS_ERR_TYPE, "module imports are not available in @antjs.org/wasm");
 }
 

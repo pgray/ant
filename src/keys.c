@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esm/exports.h"
 #include "utf8.h"
 #include "arrays.h"
 #include "keys.h"
@@ -316,6 +317,10 @@ ant_value_t js_own_property_keys(ant_t *js, ant_value_t obj, bool include_symbol
     own_keys_push_string_indexes(js, arr, &out_idx, (ant_offset_t)typed->length);
 
   if (!ptr || !ptr->shape) return arr;
+  if (enumerable_only && js_is_sealed_namespace(obj, ptr)) {
+    ant_value_t checked = esm_check_initialized(js, obj, NULL);
+    if (is_err(checked)) return checked;
+  }
   bool is_arr = (vtype(obj) == kTypeArray);
   uint32_t count = ant_shape_count(ptr->shape);
 
@@ -1037,6 +1042,11 @@ static __attribute__((noinline)) ant_value_t for_in_keys_collect(ant_t *js, ant_
     const ant_object_t *ptr = js_obj_ptr(js_func_obj(obj));
     ant_value_t keys;
     if (ptr && for_in_cache_hit(js, ptr, &keys)) return keys;
+  }
+
+  if (t == kTypeObject && js_is_sealed_namespace(obj, js_obj_ptr(obj))) {
+    ant_value_t checked = esm_check_initialized(js, obj, NULL);
+    if (is_err(checked)) return checked;
   }
 
   for_in_plan_t plan;

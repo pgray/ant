@@ -12,7 +12,6 @@
 #include "list.h"
 #include "props.h"
 #include "gc/bigints.h"
-#include "esm/exports.h"
 #include "net/listen_policy.h"
 
 #include "silver/compiler.h"
@@ -392,11 +391,6 @@ sv_func_t *js_compile_parsed_bytecode(
     return NULL;
   }
 
-  if (mode == SV_COMPILE_MODULE) {
-    ant_value_t ns = js_module_eval_active_ns(js);
-    if (is_object_type(ns)) esm_predeclare_exports(js, program, ns);
-  }
-
   sv_func_t *func = sv_compile(js, program, mode, buf, (ant_offset_t)len, eval_shadows, eval_env);
   if (!func) {
     if (!Ant_Exception_Pending(js)) js_mkerr_typed(js, JS_ERR_INTERNAL | JS_ERR_NO_STACK, "Unexpected compile error");
@@ -422,6 +416,10 @@ ant_value_t js_execute_compiled_bytecode(ant_t *js, sv_func_t *func, coroutine_t
 
 ant_value_t js_execute_compiled_module(ant_t *js, sv_func_t *func) {
   return execute_top_level(js, func, Ant_Value_Undefined, NULL);
+}
+
+ant_value_t js_start_compiled_module(ant_t *js, sv_func_t *func, coroutine_t **parked) {
+  return execute_top_level(js, func, Ant_Value_Undefined, parked);
 }
 
 static ant_value_t js_execute_compiled_repl_bytecode(
@@ -466,7 +464,6 @@ static __attribute__((noinline)) js_eval_result_t js_eval_source_miss(
 ) {
   code_arena_mark_t parse_mark = parse_arena_mark(js);
   sv_parse_goal_t goal =
-    mode == SV_COMPILE_MODULE ? SV_PARSE_MODULE :
     mode == SV_COMPILE_REPL ? SV_PARSE_REPL :
     sv_compile_mode_is_eval(mode) ? SV_PARSE_EVAL : SV_PARSE_SCRIPT;
   
@@ -503,9 +500,6 @@ static __attribute__((noinline)) js_eval_result_t js_eval_source_miss(
       break;
     case SV_COMPILE_REPL:
       value = js_execute_compiled_repl_bytecode(js, func, &async_coro);
-      break;
-    case SV_COMPILE_MODULE:
-      value = js_execute_compiled_module(js, func);
       break;
     case SV_COMPILE_SCRIPT:
     default:
@@ -625,10 +619,6 @@ static const js_eval_scope_t js_eval_no_scope = {
 
 ant_value_t js_eval_bytecode(ant_t *js, const char *buf, size_t len) {
   return js_eval_source(js, buf, len, SV_COMPILE_SCRIPT, false, js_eval_no_scope).value;
-}
-
-ant_value_t js_eval_bytecode_module(ant_t *js, const char *buf, size_t len) {
-  return js_eval_source(js, buf, len, SV_COMPILE_MODULE, false, js_eval_no_scope).value;
 }
 
 ant_value_t js_eval_bytecode_eval(ant_t *js, const char *buf, size_t len, bool strict) {

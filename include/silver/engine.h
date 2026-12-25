@@ -112,7 +112,7 @@ static const bool sv_op_ic_slots[OP__COUNT] = {
 #include "silver/opcode.h"
 };
 
-typedef struct {
+typedef struct sv_atom {
   const char *str;
   uint32_t len;
   bool maybe_numeric;

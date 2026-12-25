@@ -2,10 +2,10 @@
 
 #include "esm/loader.h"
 #include "esm/commonjs.h"
-#include "esm/exports.h"
 #include "esm/library.h"
 #include "esm/remote.h"
 #include "esm/builtin_bundle.h"
+#include "graph.h"
 #include "loader_cache.h"
 #include "loader_internal.h"
 #include "package_map.h"
@@ -60,7 +60,6 @@ typedef enum {
   ESM_PACKAGE_TYPE_COMMONJS,
 } esm_package_type_t;
 
-static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t require_module);
 static bool esm_is_path_sep(char ch) {
   return ch == '/' || ch == '\\';
 }
@@ -594,20 +593,6 @@ static void esm_sort_namespace_exports(ant_t *js, ant_object_t *ptr) {
   free(order);
 }
 
-bool esm_export_star_skips(ant_t *js, const char *name, size_t len) {
-  if (len == 7 && memcmp(name, "default", 7) == 0) return true;
-  ant_value_t target = js_module_eval_active_ns(js);
-  ant_value_t declared;
-  return is_object_type(target) && js_try_get_own_data_prop(js, target, name, len, &declared);
-}
-
-void esm_export_star_finish(ant_t *js) {
-  ant_value_t target = js_module_eval_active_ns(js);
-  ant_object_t *ptr = is_object_type(target) ? js_obj_ptr(js_as_obj(target)) : NULL;
-  if (!ptr || !ptr->shape || !js_check_brand(target, BRAND_MODULE_NAMESPACE)) return;
-  if (js_obj_ensure_unique_shape(ptr)) esm_sort_namespace_exports(js, ptr);
-}
-
 static void esm_seal_namespace(ant_t *js, ant_value_t ns) {
   ant_object_t *ptr = is_object_type(ns) ? js_obj_ptr(js_as_obj(ns)) : NULL;
   if (!ptr || !ptr->shape || !js_check_brand(ns, BRAND_MODULE_NAMESPACE)) return;
@@ -715,14 +700,12 @@ static void esm_builtin_default_exports(ant_t *js, const esm_module_t *mod, ant_
   js_set_slot_wb(js, ns, SLOT_DEFAULT, exports);
 }
 
-static ant_value_t esm_complete_namespace_module(ant_t *js, esm_module_t *mod, ant_value_t ns) {
-  mod->namespace_obj = ns;
+void esm_finish_namespace(ant_t *js, esm_module_t *mod) {
+  ant_value_t ns = mod->namespace_obj;
   esm_builtin_default_exports(js, mod, ns);
   mod->default_export = esm_default_export_or_namespace(js, ns);
-  mod->status = ESM_MODULE_LOADED;
   js_set_slot(ns, SLOT_MODULE_LOADING, Ant_Value_Undefined);
   esm_seal_namespace(js, ns);
-  return ns;
 }
 
 static bool esm_is_main_path(ant_t *js, const char *resolved_path) {
@@ -730,24 +713,13 @@ static bool esm_is_main_path(ant_t *js, const char *resolved_path) {
   return main_path && strcmp(resolved_path, main_path) == 0;
 }
 
-static ant_value_t esm_prepare_eval_ctx(
-  ant_t *js, const char *resolved_path, ant_value_t ns, ant_module_format_t format,
-  bool is_main, const char *fallback_parent_path, ant_module_t *out_ctx
-) {
-  ant_value_t module_ctx = js_create_module_context(js, resolved_path, is_main);
-  
-  if (is_err(module_ctx)) return module_ctx;
-  js_module_ctx_link_namespace(js, module_ctx, ns);
-  if (is_main) js->modules.entry = ns;
+static ant_value_t esm_prepare_module_ctx(ant_t *js, esm_module_t *mod) {
+  bool is_main = mod->is_main || esm_is_main_path(js, mod->resolved_path);
+  mod->module_ctx = js_create_module_context(js, mod->resolved_path, is_main);
+  if (is_err(mod->module_ctx)) return mod->module_ctx;
 
-  *out_ctx = (ant_module_t){
-    .module_ns = ns,
-    .module_ctx = module_ctx,
-    .prev_import_meta_prop = Ant_Value_Undefined,
-    .format = format,
-    .prev = NULL,
-  };
-  
+  js_module_ctx_link_namespace(js, mod->module_ctx, mod->namespace_obj);
+  if (is_main) js->modules.entry = mod->namespace_obj;
   return Ant_Value_Undefined;
 }
 
@@ -1584,95 +1556,6 @@ ant_value_t js_esm_compile_only(ant_t *js, const char *source, size_t len, const
   return js_mkerr_typed(js, JS_ERR_INTERNAL | JS_ERR_NO_STACK, "Unexpected compile error");
 }
 
-static ant_value_t esm_eval_ambiguous_js_source(
-  ant_t *js,
-  const char *resolved_path, const char *js_code,
-  size_t js_len, ant_value_t ns, ant_module_format_t *format, ant_value_t require_module
-) {
-  GC_ROOT_SAVE(exception_mark, js);
-  ant_value_t saved_exception = Ant_Exception_Peek(js);
-
-  GC_ROOT_PIN(js, saved_exception);
-  code_arena_mark_t parse_mark = parse_arena_mark(js);
-
-  sv_ast_t *program = sv_parse(js, js_code, (ant_offset_t)js_len, SV_PARSE_DETECT, false);
-  GC_ROOT_RESTORE(js, exception_mark);
-
-  if (!program) {
-    parse_arena_rewind(js, parse_mark);
-    Ant_Exception_Set(js, saved_exception);
-    *format = MODULE_EVAL_FORMAT_CJS;
-    if (js->modules.module_stack) js->modules.module_stack->format = *format;
-    return esm_load_commonjs_module(js, resolved_path, js_code, js_len, ns, require_module);
-  }
-
-  if (program->flags & FN_MODULE_SYNTAX) {
-    *format = MODULE_EVAL_FORMAT_ESM;
-    if (js->modules.module_stack) js->modules.module_stack->format = *format;
-    
-    sv_func_t *func = js_compile_parsed_bytecode(
-      js, program, js_code, 
-      js_len, SV_COMPILE_MODULE, 0, Ant_Value_Undefined
-    ); 
-    
-    parse_arena_rewind(js, parse_mark);
-    
-    if (!func) {
-      if (Ant_Exception_Pending(js)) return Ant_Exception_Current(js);
-      return js_mkerr_typed(js, JS_ERR_INTERNAL | JS_ERR_NO_STACK, "Unexpected compile error");
-    }
-
-    return js_execute_compiled_module(js, func);
-  }
-
-  parse_arena_rewind(js, parse_mark);
-  *format = MODULE_EVAL_FORMAT_CJS;
-  if (js->modules.module_stack) js->modules.module_stack->format = *format;
-  return esm_load_commonjs_module(js, resolved_path, js_code, js_len, ns, require_module);
-}
-
-static ant_value_t esm_eval_module_with_format(
-  ant_t *js,
-  const char *resolved_path, const char *js_code,
-  size_t js_len, ant_value_t ns, ant_module_format_t *format, ant_value_t require_module
-) {
-  if (*format == MODULE_EVAL_FORMAT_UNKNOWN) return esm_eval_ambiguous_js_source(
-    js, resolved_path, js_code, 
-    js_len, ns, format, require_module
-  );
-  if (*format == MODULE_EVAL_FORMAT_CJS) 
-    return esm_load_commonjs_module(js, resolved_path, js_code, js_len, ns, require_module);
-  return js_eval_bytecode_module(js, js_code, js_len);
-}
-
-ant_value_t js_esm_eval_module_source(
-  ant_t *js, const char *resolved_path, const char *js_code, size_t js_len, ant_value_t ns
-) {
-  if (js->modules.sealed && esm_has_builtin_scheme(resolved_path))
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Module key '%s' is reserved for a built-in module", resolved_path);
-
-  ant_module_format_t format = esm_decide_module_format(js, resolved_path);
-  ant_module_t eval_ctx;
-  
-  ant_value_t prep_res = esm_prepare_eval_ctx(
-    js, resolved_path, ns, format, 
-    js->modules.module_stack == NULL, NULL, &eval_ctx
-  );
-  
-  if (is_err(prep_res)) return prep_res;
-  js_module_eval_ctx_push(js, &eval_ctx);
-  
-  ant_value_t result = esm_eval_module_with_format(
-    js, resolved_path, js_code, 
-    js_len, ns, &format, Ant_Value_Undefined
-  );
-
-  js_module_eval_ctx_pop(js, &eval_ctx);
-  if (vtype(result) == kTypePromise && vtype(js_get_slot(ns, SLOT_MODULE_EVALUATION)) != kTypePromise)
-    js_set_slot_wb(js, ns, SLOT_MODULE_EVALUATION, result);
-  return result;
-}
-
 static esm_module_kind_t esm_classify_module_kind(const char *resolved_path) {
   if (esm_is_data_url(resolved_path)) return ESM_MODULE_KIND_URL;
   if (esm_is_url(resolved_path)) return ESM_MODULE_KIND_URL;
@@ -1702,6 +1585,43 @@ esm_module_t *esm_find_module(ant_t *js, const char *module_key) {
   return mod;
 }
 
+static void esm_free_module(esm_module_t *module) {
+  esm_record_free(module->record);
+  free(module->async_parents);
+  free(module->source);
+  free(module->path);
+  free(module->cache_key);
+  free(module->resolved_path);
+  free(module->url_content);
+  if (module->owns_embedded) free((void *)module->embedded_code);
+  free(module);
+}
+
+static esm_module_t *esm_allocate_module(const char *path, const char *resolved_path, char *cache_key) {
+  esm_module_t *mod = malloc(sizeof(*mod));
+  if (!mod) {
+    free(cache_key);
+    return NULL;
+  }
+
+  *mod = (esm_module_t){
+    .path = strdup(path),
+    .cache_key = cache_key,
+    .resolved_path = strdup(resolved_path),
+    .namespace_obj = Ant_Value_Undefined,
+    .default_export = Ant_Value_Undefined,
+    .module_ctx = Ant_Value_Undefined,
+    .error = Ant_Value_Undefined,
+    .promise = Ant_Value_Undefined,
+    .status = ESM_MODULE_UNLOADED,
+    .kind = esm_classify_module_kind(resolved_path),
+  };
+
+  if (mod->path && mod->resolved_path) return mod;
+  esm_free_module(mod);
+  return NULL;
+}
+
 static esm_module_t *esm_create_module(
   ant_t *js,
   const char *path,
@@ -1726,49 +1646,24 @@ static esm_module_t *esm_create_module(
     return existing_mod;
   }
 
-  esm_module_t *mod = (esm_module_t *)malloc(sizeof(esm_module_t));
-  if (!mod) {
-    free(cache_key);
-    return NULL;
-  }
+  esm_module_t *mod = esm_allocate_module(path, resolved_path, cache_key);
+  if (!mod) return NULL;
 
-  bool owns_embedded = false;
   if (embedded_code && copy_embedded) {
     uint8_t *copy = (uint8_t *)malloc(embedded_code_len);
     if (!copy) {
-      free(cache_key);
-      free(mod);
+      esm_free_module(mod);
       return NULL;
     }
     memcpy(copy, embedded_code, embedded_code_len);
     embedded_code = copy;
-    owns_embedded = true;
+    mod->owns_embedded = true;
   }
 
-  *mod = (esm_module_t){
-    .path = strdup(path),
-    .cache_key = cache_key,
-    .resolved_path = strdup(resolved_path),
-    .namespace_obj = Ant_Value_Undefined,
-    .default_export = Ant_Value_Undefined,
-    .status = ESM_MODULE_UNLOADED,
-    .kind = kind_hint != ESM_MODULE_KIND_NONE ? kind_hint : esm_classify_module_kind(resolved_path),
-    .format = format,
-    .url_content = NULL,
-    .url_content_len = 0,
-    .embedded_code = embedded_code,
-    .embedded_code_len = embedded_code_len,
-    .owns_embedded = owns_embedded,
-  };
-
-  if (!mod->path || !mod->resolved_path) {
-    if (owns_embedded) free((void *)mod->embedded_code);
-    free(mod->path);
-    free(mod->cache_key);
-    free(mod->resolved_path);
-    free(mod);
-    return NULL;
-  }
+  mod->embedded_code = embedded_code;
+  mod->embedded_code_len = embedded_code_len;
+  mod->format = format;
+  if (kind_hint != ESM_MODULE_KIND_NONE) mod->kind = kind_hint;
 
   HASH_ADD_STR(st->modules, cache_key, mod);
   st->module_count++;
@@ -1779,12 +1674,37 @@ static esm_module_t *esm_create_module(
 static void esm_remove_module(ant_esm_state_t *state, esm_module_t *module) {
   HASH_DEL(state->modules, module);
   state->module_count--;
-  free(module->path);
-  free(module->cache_key);
-  free(module->resolved_path);
-  free(module->url_content);
-  if (module->owns_embedded) free((void *)module->embedded_code);
-  free(module);
+  esm_free_module(module);
+}
+
+static void esm_detach_module(ant_esm_state_t *state, esm_module_t *module) {
+  module->next_detached = state->detached;
+  state->detached = module;
+}
+
+static void esm_forget_detached(ant_esm_state_t *state, esm_module_t *module) {
+  esm_module_t **link = &state->detached;
+  while (*link && *link != module) link = &(*link)->next_detached;
+  if (*link) *link = module->next_detached;
+  esm_free_module(module);
+}
+
+static bool esm_module_evaluating(const esm_module_t *mod) {
+  return mod->status == ESM_MODULE_EVALUATING || mod->status == ESM_MODULE_EVALUATING_ASYNC;
+}
+
+// Other modules may still point at a reloaded one, so only its values go away.
+static void esm_retire_module(ant_esm_state_t *state, esm_module_t *module) {
+  HASH_DEL(state->modules, module);
+  state->module_count--;
+  esm_detach_module(state, module);
+  if (esm_module_evaluating(module)) return;
+
+  esm_record_free(module->record);
+  module->record = NULL;
+  module->status = ESM_MODULE_LOADED;
+  module->failed = false;
+  module->namespace_obj = module->default_export = module->module_ctx = module->error = module->promise = Ant_Value_Undefined;
 }
 
 void js_esm_cleanup_module_cache(ant_t *js) {
@@ -1792,6 +1712,10 @@ void js_esm_cleanup_module_cache(ant_t *js) {
   if (st) {
     esm_module_t *current, *tmp;
     HASH_ITER(hh, st->modules, current, tmp) esm_remove_module(st, current);
+    while ((current = st->detached)) {
+      st->detached = current->next_detached;
+      esm_free_module(current);
+    }
     st->module_count = 0;
   }
 
@@ -1816,7 +1740,7 @@ void js_esm_invalidate_files(ant_t *js) {
   HASH_ITER(hh, st->modules, mod, tmp) {
     if (!esm_module_reloadable(mod)) continue;
     if (is_object_type(cache)) js_delete_prop(js, cache, mod->resolved_path, strlen(mod->resolved_path));
-    esm_remove_module(st, mod);
+    esm_retire_module(st, mod);
   }
 
   if (Ant_Exception_Pending(js)) js_take_thrown(js, Ant_Value_Undefined);
@@ -1927,33 +1851,6 @@ static ant_value_t esm_load_value_module(ant_t *js, esm_module_t *mod, ant_value
   }
 }
 
-static void esm_module_record_cleanup(ant_t *js, esm_module_record_t *record) {
-  if (!record || !record->has_mark) return;
-  parse_arena_rewind(js, record->mark);
-  record->has_mark = false;
-  record->program = NULL;
-}
-
-static sv_func_t *esm_compile_parsed_record(
-  ant_t *js, esm_module_record_t *record, ant_module_t *eval_ctx, const char *filename,
-  const char *source, size_t source_len
-) {
-  const char *prev_filename = js->filename;
-  js_set_filename(js, filename);
-  js_module_eval_ctx_push(js, eval_ctx);
-  
-  sv_func_t *func = js_compile_parsed_bytecode(
-    js, record->program, source,
-    source_len, SV_COMPILE_MODULE, 0, Ant_Value_Undefined
-  );
-  
-  js_module_eval_ctx_pop(js, eval_ctx);
-  esm_module_record_cleanup(js, record);
-  js_set_filename(js, prev_filename);
-  
-  return func;
-}
-
 static ant_value_t esm_import_not_found_error(ant_t *js, const char *specifier, const char *base_path);
 static ant_value_t esm_module_not_found_error(ant_t *js, const char *specifier);
 static ant_value_t esm_require_async_module_error(ant_t *js);
@@ -1963,154 +1860,73 @@ static ant_value_t esm_compile_error(ant_t *js) {
   return js_mkerr_typed(js, JS_ERR_INTERNAL | JS_ERR_NO_STACK, "Unexpected compile error");
 }
 
-static ant_value_t esm_evaluation_promise(ant_value_t ns) {
-  if (!is_object_type(ns)) return Ant_Value_Undefined;
-  ant_value_t promise = js_get_slot(ns, SLOT_MODULE_EVALUATION);
-  return vtype(promise) == kTypePromise ? promise : Ant_Value_Undefined;
-}
-
-static js_promise_settlement_t esm_evaluation_settlement(ant_t *js, ant_value_t ns, ant_value_t *value) {
-  ant_value_t promise = esm_evaluation_promise(ns);
-  if (vtype(promise) != kTypePromise) return JS_PROMISE_FULFILLED;
-  return js_promise_get_settlement(js, promise, value);
-}
-
-static bool esm_evaluation_pending(ant_t *js, ant_value_t ns) {
-  ant_value_t value;
-  return esm_evaluation_settlement(js, ns, &value) == JS_PROMISE_PENDING;
-}
-
 bool js_esm_entry_pending(ant_t *js) {
-  return esm_evaluation_pending(js, js->modules.entry);
+  ant_value_t entry = js->modules.entry;
+  ant_value_t promise = is_object_type(entry) ? js_get_slot(entry, SLOT_MODULE_EVALUATION) : Ant_Value_Undefined;
+  return vtype(promise) == kTypePromise && js_promise_get_settlement(js, promise, NULL) == JS_PROMISE_PENDING;
 }
 
-static void esm_set_evaluation_promise(ant_t *js, ant_value_t ns, ant_value_t promise) {
-  ant_esm_state_t *state = esm_state(js);
-  if (state) state->evaluation_count++;
-  js_set_slot_wb(js, ns, SLOT_MODULE_EVALUATION, promise);
-  js_mark_promise_handled(js, promise);
-}
+static ant_value_t esm_parse_module(ant_t *js, esm_module_t *mod, const char *code, size_t len, sv_ast_t **program) {
+  *program = NULL;
+  if (mod->format == MODULE_EVAL_FORMAT_CJS) return Ant_Value_Undefined;
 
-static ant_value_t esm_record_evaluation_failure(ant_t *js, ant_value_t ns, ant_value_t error) {
   GC_ROOT_SCOPE(mark, js);
-  ant_value_t reason = js_take_thrown(js, error);
-  GC_ROOT_PIN(js, reason);
-  
-  ant_value_t promise = js_mkpromise(js);
-  GC_ROOT_PIN(js, promise);
-  esm_set_evaluation_promise(js, ns, promise);
-  js_reject_promise(js, promise, reason);
-  
-  return js_throw(js, reason);
-}
-
-static ant_value_t esm_handle_module_promise(ant_t *js, ant_value_t ns, ant_value_t result) {
-  if (vtype(result) != kTypePromise) return result;
-
-  ant_esm_state_t *state = js->modules.state;
-  if (state && state->dynamic_import_depth > 0) esm_set_evaluation_promise(js, ns, result);
-  else {
-    js_set_slot_wb(js, ns, SLOT_MODULE_EVALUATION, result);
-    js_run_event_loop(js);
-  }
-  
-  return result;
-}
-
-static ant_value_t esm_execute_module_function(ant_t *js, ant_module_t *eval_ctx, sv_func_t *func) {
-  const char *prev_filename = js->filename;
-  js_set_filename(js, js_module_ctx_filename(eval_ctx->module_ctx));
-  js_module_eval_ctx_push(js, eval_ctx);
-
-  ant_async_scope_t async_scope;
-  Ant_AsyncContext_Enter(js, &async_scope, Ant_Value_Undefined);
-
-  ant_value_t result = js_execute_compiled_module(js, func);
-  Ant_AsyncContext_Leave(js, &async_scope);
-  result = esm_handle_module_promise(js, eval_ctx->module_ns, result);
-
-  js_module_eval_ctx_pop(js, eval_ctx);
-  js_set_filename(js, prev_filename);
-  
-  return result;
-}
-
-static ant_value_t esm_parse_module_record(
-  ant_t *js,
-  const char *resolved_path,
-  const char *js_code,
-  size_t js_len,
-  ant_module_format_t *format,
-  esm_module_record_t *out
-) {
-  *out = (esm_module_record_t){0};
-
-  if (*format == MODULE_EVAL_FORMAT_CJS) {
-    out->fallback_cjs = true;
-    return Ant_Value_Undefined;
-  }
-
-  out->mark = parse_arena_mark(js);
-  out->has_mark = true;
-
-  GC_ROOT_SAVE(exception_mark, js);
   ant_value_t saved_exception = Ant_Exception_Peek(js);
   GC_ROOT_PIN(js, saved_exception);
 
-  sv_parse_goal_t goal = *format == MODULE_EVAL_FORMAT_ESM ? SV_PARSE_MODULE : SV_PARSE_DETECT;
-  sv_ast_t *program = sv_parse(js, js_code, (ant_offset_t)js_len, goal, false);
-  GC_ROOT_RESTORE(js, exception_mark);
+  bool detect = mod->format == MODULE_EVAL_FORMAT_UNKNOWN;
+  sv_ast_t *parsed = sv_parse(js, code, (ant_offset_t)len, detect ? SV_PARSE_DETECT : SV_PARSE_MODULE, false);
+  if (!parsed && !detect) return esm_compile_error(js);
 
-  if (!program) {
-    if (*format == MODULE_EVAL_FORMAT_UNKNOWN) {
-      Ant_Exception_Set(js, saved_exception);
-      *format = MODULE_EVAL_FORMAT_CJS;
-      out->fallback_cjs = true;
-      esm_module_record_cleanup(js, out);
-      return Ant_Value_Undefined;
-    }
-
-    ant_value_t err = Ant_Exception_Pending(js)
-      ? Ant_Exception_Current(js) : js_mkerr_typed(
-      js, JS_ERR_INTERNAL | JS_ERR_NO_STACK,
-      "Unexpected parse error in module: %s",
-      resolved_path
-    );
-
-    esm_module_record_cleanup(js, out);
-    return err;
+  if (detect && !(parsed && (parsed->flags & FN_MODULE_SYNTAX))) {
+    if (!parsed) Ant_Exception_Set(js, saved_exception);
+    mod->format = MODULE_EVAL_FORMAT_CJS;
+    return Ant_Value_Undefined;
   }
 
-  if (*format == MODULE_EVAL_FORMAT_UNKNOWN) {
-    if (program->flags & FN_MODULE_SYNTAX) *format = MODULE_EVAL_FORMAT_ESM;
-    else {
-      *format = MODULE_EVAL_FORMAT_CJS;
-      out->fallback_cjs = true;
-      esm_module_record_cleanup(js, out);
-      return Ant_Value_Undefined;
-    }
-  }
-
-  out->program = program;
-  out->is_esm = *format == MODULE_EVAL_FORMAT_ESM;
+  mod->format = MODULE_EVAL_FORMAT_ESM;
+  *program = parsed;
   return Ant_Value_Undefined;
 }
 
-static bool esm_static_dependency_specifier(sv_ast_t *stmt, sv_ast_t **out_spec) {
-  if (out_spec) *out_spec = NULL;
-  if (!stmt) return false;
+static sv_func_t *esm_compile_program(ant_t *js, sv_ast_t *program, const char *code, size_t len) {
+  return js_compile_parsed_bytecode(js, program, code, len, SV_COMPILE_MODULE, 0, Ant_Value_Undefined);
+}
 
-  if (stmt->type == N_IMPORT_DECL) {
-    if (out_spec) *out_spec = ast_right(stmt);
-    return true;
+static ant_value_t esm_create_record(ant_t *js, esm_module_t *mod, sv_ast_t *program, const char *code, size_t len) {
+  esm_record_t *record = esm_record_create(js, program);
+  if (!record) return esm_compile_error(js);
+  mod->record = record;
+
+  record->func = esm_compile_program(js, program, code, len);
+  if (!record->func) return esm_compile_error(js);
+  record->has_tla = record->func->is_tla;
+  record->typescript = is_typescript_file(mod->resolved_path);
+  return Ant_Value_Undefined;
+}
+
+// Classic scripts keep their source until they run, modules compile right away.
+static ant_value_t esm_adopt_source(ant_t *js, esm_module_t *mod, char *code, size_t len) {
+  const char *previous = js->filename;
+  js_set_filename(js, mod->resolved_path);
+
+  code_arena_mark_t mark = parse_arena_mark(js);
+  sv_ast_t *program = NULL;
+  ant_value_t result = esm_parse_module(js, mod, code, len, &program);
+
+  if (!is_err(result) && !is_object_type(mod->namespace_obj)) mod->namespace_obj = esm_make_namespace_object(js);
+  if (!is_err(result) && program) result = esm_create_record(js, mod, program, code, len);
+  parse_arena_rewind(js, mark);
+
+  if (!is_err(result)) result = esm_prepare_module_ctx(js, mod);
+  js_set_filename(js, previous);
+
+  if (is_err(result) || program) free(code);
+  else {
+    mod->source = code;
+    mod->source_len = len;
   }
-
-  if (stmt->type == N_EXPORT && (stmt->flags & EX_FROM)) {
-    if (out_spec) *out_spec = ast_right(stmt);
-    return true;
-  }
-
-  return false;
+  return result;
 }
 
 esm_builtin_t esm_find_builtin(ant_t *js, const char *specifier, size_t spec_len) {
@@ -2139,35 +1955,39 @@ static const char *esm_builtin_name(esm_builtin_t builtin) {
   return ant_library_name(builtin.host ? &builtin.host->entry : builtin.library);
 }
 
-static ant_value_t esm_load_builtin(ant_t *js, const char *specifier, esm_builtin_t builtin) {
+static ant_value_t esm_builtin_target(ant_t *js, const char *specifier, esm_builtin_t builtin, esm_module_t **module) {
+  *module = NULL;
   if (builtin.library) return ant_library_namespace(js, builtin.library);
 
-  if (builtin.host) return esm_get_or_load_ex(
-    js, specifier,
-    builtin.host->entry.name,
-    builtin.host->entry.name,
-    MODULE_EVAL_FORMAT_ESM,
-    builtin.host->source,
-    builtin.host->source_len,
-    false, ESM_MODULE_KIND_NONE
-  );
-
-  const ant_builtin_bundle_module_t *module = esm_lookup_builtin_module(builtin.alias->module_id);
-  if (!module) return js_mkerr(js, "Invalid builtin module id");
-
-  const char *key = builtin.alias->source_name;
-  esm_module_t *mod = esm_find_module(js, key);
-
-  if (!mod) {
-    mod = esm_create_module(
-      js, specifier, key, key, module->format,
-      module->code, module->code_len, false, ESM_MODULE_KIND_NONE
+  if (builtin.host) {
+    const char *name = builtin.host->entry.name;
+    *module = esm_create_module(
+      js, specifier, name, name, MODULE_EVAL_FORMAT_ESM,
+      builtin.host->source, builtin.host->source_len, false, ESM_MODULE_KIND_NONE
     );
-    if (!mod) return js_mkerr(js, "Cannot create module");
-    mod->builtin = true;
+    return *module ? Ant_Value_Undefined : js_mkerr(js, "Cannot create module");
   }
 
-  return esm_load_module(js, mod, Ant_Value_Undefined);
+  const ant_builtin_bundle_module_t *source = esm_lookup_builtin_module(builtin.alias->module_id);
+  if (!source) return js_mkerr(js, "Invalid builtin module id");
+
+  const char *key = builtin.alias->source_name;
+  *module = esm_find_module(js, key);
+  if (*module) return Ant_Value_Undefined;
+
+  *module = esm_create_module(
+    js, specifier, key, key, source->format,
+    source->code, source->code_len, false, ESM_MODULE_KIND_NONE
+  );
+  if (!*module) return js_mkerr(js, "Cannot create module");
+  (*module)->builtin = true;
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t esm_load_builtin(ant_t *js, const char *specifier, esm_builtin_t builtin) {
+  esm_module_t *module = NULL;
+  ant_value_t ns = esm_builtin_target(js, specifier, builtin, &module);
+  return module ? esm_load_module(js, module, Ant_Value_Undefined) : ns;
 }
 
 bool esm_module_is_builtin(ant_t *js, const char *module_key) {
@@ -2283,14 +2103,16 @@ static ant_value_t esm_locate(
   return Ant_Value_Undefined;
 }
 
-static ant_value_t esm_load_target(ant_t *js, const esm_target_t *target) {
+static ant_value_t esm_target_module(ant_t *js, const esm_target_t *target, esm_module_t **module) {
+  *module = NULL;
   if (target->kind == ESM_TARGET_NAMESPACE) return target->ns;
-  if (target->kind == ESM_TARGET_BUILTIN) return esm_load_builtin(js, target->specifier, target->builtin);
-  
-  return esm_get_or_load_ex(
+  if (target->kind == ESM_TARGET_BUILTIN) return esm_builtin_target(js, target->specifier, target->builtin, module);
+
+  *module = esm_create_module(
     js, target->specifier, target->path, target->path,
     MODULE_EVAL_FORMAT_UNKNOWN, NULL, 0, false, ESM_MODULE_KIND_NONE
   );
+  return *module ? Ant_Value_Undefined : js_mkerr(js, "Cannot create module");
 }
 
 ant_value_t esm_require_load_builtin(ant_t *js, const char *specifier, esm_builtin_t builtin) {
@@ -2312,315 +2134,111 @@ ant_value_t js_esm_load_node_builtin(ant_t *js, const char *specifier, size_t sp
     : esm_load_builtin(js, specifier, builtin);
 }
 
-static ant_value_t esm_load_static_dependency(ant_t *js, esm_module_t *parent, sv_ast_t *spec) {
-  if (!spec || spec->type != N_STRING || !ast_str(spec)) return Ant_Value_Undefined;
+static ant_value_t esm_import_type_check(ant_t *js, ant_value_t attrs, const char *display, bool is_json) {
+  if (!is_object_type(attrs)) return Ant_Value_Undefined;
+  ant_value_t type = js_get(js, attrs, "type");
+  if (is_err(type) || vtype(type) != kTypeString) return is_err(type) ? type : Ant_Value_Undefined;
 
-  if (esm_hooks_present(js)) {
-    bool handled = false;
-    ant_value_t ns = esm_import_via_hooks(js, ast_str(spec), ast_len(spec), parent->resolved_path, Ant_Value_Undefined, false, &handled);
-    if (handled) return ns;
+  size_t type_len = 0;
+  const char *type_str = js_getstr(js, type, &type_len);
+  if (!type_str) return Ant_Value_Undefined;
+  
+  if (type_len != 4 || memcmp(type_str, "json", 4) != 0) return js_mkerr_typed(
+    js, JS_ERR_TYPE, 
+    "Import attribute \"type\" with value \"%.*s\" is not supported", 
+    (int)type_len, type_str
+  );
+
+  if (!display || is_json) return Ant_Value_Undefined;
+  return js_mkerr_typed(js, JS_ERR_TYPE, "Module \"%s\" is not of type \"json\"", display);
+}
+
+static ant_value_t esm_import_target(ant_t *js, const esm_target_t *target, const char *base_path, ant_value_t attrs, esm_module_t **module) {
+  ant_value_t checked = Ant_Value_Undefined;
+
+  switch (target->kind) {
+    case ESM_TARGET_MISSING:
+      return esm_import_not_found_error(js, target->specifier, esm_referrer_path(js, base_path));
+
+    case ESM_TARGET_BUILTIN:
+      checked = esm_import_type_check(js, attrs, target->specifier, false);
+      if (is_err(checked)) return checked;
+      break;
+
+    case ESM_TARGET_MODULE:
+      checked = esm_import_type_check(js, attrs, target->path, esm_classify_module_kind(target->path) == ESM_MODULE_KIND_JSON);
+      if (is_err(checked)) return checked;
+      break;
+
+    case ESM_TARGET_NAMESPACE: break;
   }
 
-  esm_target_t target;
-  ant_value_t result = esm_locate(
-    js, ast_str(spec), ast_len(spec), parent->resolved_path,
-    parent->builtin ? ESM_LOCATE_TRUSTED : 0, &target
-  );
-  if (is_err(result)) return result;
-
-  result = target.kind == ESM_TARGET_MISSING
-    ? esm_import_not_found_error(js, target.specifier, parent->resolved_path)
-    : esm_load_target(js, &target);
-
-  esm_target_free(&target);
-  return result;
+  return esm_target_module(js, target, module);
 }
 
 typedef struct {
-  ant_value_t *promises;
-  ant_value_t settled;
-  int count;
-  int cap;
-} esm_pending_evaluations_t;
+  esm_module_list_t stack;
+  esm_module_list_t created;
+  esm_module_list_t records;
+  uint32_t id;
+  int index;
+} esm_loading_t;
 
-static bool esm_pending_evaluations_add(esm_pending_evaluations_t *pending, ant_value_t promise) {
-  for (int i = 0; i < pending->count; i++)
-    if (pending->promises[i] == promise) return true;
-  
-  if (pending->count >= pending->cap) {
-    int cap = pending->cap ? pending->cap * 2 : 4;
-    ant_value_t *grown = realloc(pending->promises, (size_t)cap * sizeof(*grown));
-    if (!grown) return false;
-    pending->promises = grown;
-    pending->cap = cap;
-  }
-  
-  pending->promises[pending->count++] = promise;
-  return true;
+static ant_value_t esm_request_attrs(ant_t *js, const esm_request_t *request) {
+  if (!request->type.str) return Ant_Value_Undefined;
+  ant_value_t attrs = Ant_Object_CreateBare(js);
+  GC_ROOT_SCOPE(mark, js);
+  GC_ROOT_PIN(js, attrs);
+  js_set(js, attrs, "type", js_mkstr(js, request->type.str, request->type.len));
+  return attrs;
 }
 
-__attribute__((noinline, cold)) 
-static void esm_prepare_registry_dependencies(ant_t *js, esm_module_t *mod, sv_ast_t *program, int first) {
+static ant_value_t esm_resolve_request(ant_t *js, const esm_module_t *parent, esm_request_t *request) {
+  const char *specifier = request->specifier.str;
+  size_t len = request->specifier.len;
+
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t attrs = esm_request_attrs(js, request);
+  GC_ROOT_PIN(js, attrs);
+
+  if (esm_hooks_present(js)) {
+    bool handled = false;
+    request->ns = esm_import_via_hooks(js, specifier, len, parent->resolved_path, attrs, false, &handled, &request->module);
+    if (handled) return request->ns;
+  }
+
+  esm_target_t target;
+  ant_value_t result = esm_locate(js, specifier, len, parent->resolved_path, parent->builtin ? ESM_LOCATE_TRUSTED : 0, &target);
+  if (is_err(result)) return result;
+
+  request->ns = esm_import_target(js, &target, parent->resolved_path, attrs, &request->module);
+  esm_target_free(&target);
+  return request->ns;
+}
+
+__attribute__((noinline, cold))
+static void esm_prepare_registry_requests(ant_t *js, const esm_module_t *mod, int first) {
   if (esm_hooks_present(js)) return;
 
-  const char **specifiers = NULL;
+  const esm_record_t *record = mod->record;
+  const char **specifiers = calloc((size_t)record->request_count, sizeof(*specifiers));
+  if (!specifiers) return;
+
   size_t count = 0;
-
-  for (int i = first; i < ast_argc(program); i++) {
-    sv_ast_t *spec = NULL;
-    if (!esm_static_dependency_specifier(ast_arg(program, i), &spec)) continue;
-    if (!spec || spec->type != N_STRING || !esm_registry_specifier(ast_str(spec))) continue;
-
-    if (!specifiers) specifiers = calloc((size_t)ast_argc(program), sizeof(*specifiers));
-    if (!specifiers) return;
-    specifiers[count++] = ast_str(spec);
-  }
+  for (int i = first; i < record->request_count; i++)
+    if (esm_registry_specifier(record->requests[i].specifier.str)) specifiers[count++] = record->requests[i].specifier.str;
 
   if (count > 1) esm_registry_prepare(js, specifiers, count, mod->resolved_path);
   free(specifiers);
 }
 
-static ant_value_t esm_instantiate_static_dependencies(
-  ant_t *js, esm_module_t *mod, sv_ast_t *program, ant_value_t ns, esm_pending_evaluations_t *pending
-) {
-  if (!program || program->type != N_PROGRAM) return Ant_Value_Undefined;
-
-  esm_predeclare_exports(js, program, ns);
-  bool prepared = false;
-
-  for (int i = 0; i < ast_argc(program); i++) {
-    sv_ast_t *spec = NULL;
-    if (!esm_static_dependency_specifier(ast_arg(program, i), &spec)) continue;
-
-    if (!prepared && spec && spec->type == N_STRING && esm_registry_specifier(ast_str(spec))) {
-      esm_prepare_registry_dependencies(js, mod, program, i);
-      prepared = true;
-    }
-
-    ant_value_t dep = esm_load_static_dependency(js, mod, spec);
-    if (is_err(dep)) return dep;
-    
-    ant_value_t evaluation = esm_evaluation_promise(dep);
-    if (vtype(evaluation) != kTypePromise) continue;
-    if (!esm_evaluation_pending(js, dep)) pending->settled = evaluation;
-    else if (!esm_pending_evaluations_add(pending, evaluation)) return js_mkerr(js, "oom");
-  }
-
-  return Ant_Value_Undefined;
-}
-
-enum {
-  ESM_DEFERRED_PROMISE,
-  ESM_DEFERRED_CODE,
-  ESM_DEFERRED_CONTEXT,
-  ESM_DEFERRED_NAMESPACE,
-  ESM_DEFERRED_KEY,
-  ESM_DEFERRED_FIELD_COUNT,
-};
-
-static esm_module_t *esm_deferred_module(ant_t *js, ant_value_t fields) {
-  ant_esm_state_t *state = js->modules.state;
-  if (!state) return NULL;
-  
-  size_t key_len = 0;
-  const char *key = js_getstr(js, js_arr_get(js, fields, ESM_DEFERRED_KEY), &key_len);
-  esm_module_t *mod = NULL;
-  if (key) HASH_FIND(hh, state->modules, key, key_len, mod);
-  
-  return mod && mod->namespace_obj == js_arr_get(js, fields, ESM_DEFERRED_NAMESPACE) ? mod : NULL;
-}
-
-static bool esm_deferred_claim(ant_value_t job, bool all_dependencies) {
-  ant_value_t waits = js_get_slot(job, SLOT_AUX);
-  if (vtype(waits) != kTypeNumber) return false;
-  
-  int remaining = (int)Ant_Value_AsNumberUnchecked(waits) - 1;
-  bool claimed = !all_dependencies || remaining == 0;
-  js_set_slot(job, SLOT_AUX, claimed ? Ant_Value_Undefined : Ant_Value_FromNumber(remaining));
-  
-  return claimed;
-}
-
-static void esm_deferred_settle(ant_t *js, ant_value_t fields, ant_value_t result) {
-  ant_value_t promise = js_arr_get(js, fields, ESM_DEFERRED_PROMISE);
-  esm_module_t *mod = esm_deferred_module(js, fields);
-  
-  if (is_err(result)) {
-    if (mod) mod->status = ESM_MODULE_UNLOADED;
-    js_reject_promise(js, promise, js_take_thrown(js, result));
-    return;
-  }
-  
-  if (mod) esm_complete_namespace_module(js, mod, mod->namespace_obj);
-  js_resolve_promise(js, promise, vtype(result) == kTypePromise ? result : Ant_Value_Undefined);
-}
-
-static ant_value_t esm_deferred_dependency_ready(ant_params_t) {
-  ant_value_t job = js_get_slot(call_func, SLOT_DATA);
-  if (!esm_deferred_claim(job, true)) return Ant_Value_Undefined;
-  
-  ant_value_t fields = js_get_slot(job, SLOT_DATA);
-  ant_value_t ns = js_arr_get(js, fields, ESM_DEFERRED_NAMESPACE);
-  
-  ant_module_t eval_ctx = {
-    .module_ns = ns,
-    .module_ctx = js_arr_get(js, fields, ESM_DEFERRED_CONTEXT),
-    .prev_import_meta_prop = Ant_Value_Undefined,
-    .format = MODULE_EVAL_FORMAT_ESM,
-    .prev = NULL,
-  };
-  
-  ant_esm_state_t *state = js->modules.state;
-  sv_func_t *func = (sv_func_t *)vptr(js_arr_get(js, fields, ESM_DEFERRED_CODE));
-  
-  state->dynamic_import_depth++;
-  ant_value_t result = esm_execute_module_function(js, &eval_ctx, func);
-  state->dynamic_import_depth--;
-  
-  esm_deferred_settle(js, fields, result);
-  return Ant_Value_Undefined;
-}
-
-static ant_value_t esm_deferred_dependency_failed(ant_params_t) {
-  ant_value_t job = js_get_slot(call_func, SLOT_DATA);
-  if (!esm_deferred_claim(job, false)) return Ant_Value_Undefined;
-  
-  esm_deferred_settle(js, js_get_slot(job, SLOT_DATA), js_throw(js, nargs > 0 ? args[0] : Ant_Value_Undefined));
-  return Ant_Value_Undefined;
-}
-
-static ant_value_t esm_defer_evaluation(
-  ant_t *js, esm_module_t *mod, sv_func_t *func, ant_value_t module_ctx,
-  const esm_pending_evaluations_t *pending
-) {
-  GC_ROOT_SCOPE(mark, js);
-  
-  ant_value_t promise = js_mkpromise(js);
-  GC_ROOT_PIN(js, promise);
-  ant_value_t key = js_mkstr(js, mod->cache_key, strlen(mod->cache_key));
-  GC_ROOT_PIN(js, key);
-  
-  ant_value_t values[ESM_DEFERRED_FIELD_COUNT] = {
-    [ESM_DEFERRED_PROMISE] = promise,
-    [ESM_DEFERRED_CODE] = mkref(kTypeFunctionInfo, func),
-    [ESM_DEFERRED_CONTEXT] = module_ctx,
-    [ESM_DEFERRED_NAMESPACE] = mod->namespace_obj,
-    [ESM_DEFERRED_KEY] = key,
-  };
-  
-  ant_value_t fields = js_mkarr_dense_literal(js, values, ESM_DEFERRED_FIELD_COUNT);
-  GC_ROOT_PIN(js, fields);
-  ant_value_t job = Ant_Object_CreateBare(js);
-  GC_ROOT_PIN(js, job);
-  
-  js_set_slot_wb(js, job, SLOT_DATA, fields);
-  js_set_slot(job, SLOT_AUX, Ant_Value_FromNumber(pending->count));
-  esm_set_evaluation_promise(js, mod->namespace_obj, promise);
-  
-  ant_value_t ready = js_make_data_cfunc(js, job, esm_deferred_dependency_ready);
-  GC_ROOT_PIN(js, ready);
-  ant_value_t failed = js_make_data_cfunc(js, job, esm_deferred_dependency_failed);
-  GC_ROOT_PIN(js, failed);
-  
-  for (int i = 0; i < pending->count; i++)
-    Ant_Promise_Observe(js, pending->promises[i], ready, failed);
-  
-  return mod->namespace_obj;
-}
-
-static ant_value_t esm_evaluate_esm_record(
-  ant_t *js, esm_module_t *mod, esm_module_record_t *record,
-  ant_module_t *eval_ctx, char *source, size_t source_len, bool *deferred
-) {
-  esm_pending_evaluations_t pending = {0};
-  ant_value_t loaded = esm_instantiate_static_dependencies(js, mod, record->program, eval_ctx->module_ns, &pending);
-  
-  if (is_err(loaded)) {
-    esm_module_record_cleanup(js, record);
-    free(pending.promises);
-    free(source);
-    return loaded;
-  }
-  
-  sv_func_t *func = esm_compile_parsed_record(js, record, eval_ctx, mod->resolved_path, source, source_len);
-  free(source);
-  
-  ant_value_t result = Ant_Value_Undefined;
-  *deferred = func && pending.count > 0;
-  
-  ant_esm_state_t *state = js->modules.state;
-  bool required = state && state->require_depth > 0;
-  bool async_graph = func && (func->is_tla || pending.count > 0 || vtype(pending.settled) == kTypePromise);
-  
-  if (!func) result = esm_compile_error(js);
-  else if (required && async_graph) {
-    *deferred = false;
-    state->require_async = true;
-    result = esm_require_async_module_error(js);
-  } else if (*deferred) result = esm_defer_evaluation(js, mod, func, eval_ctx->module_ctx, &pending);
-  else {
-    result = esm_execute_module_function(js, eval_ctx, func);
-    bool inherits = !is_err(result) && vtype(result) != kTypePromise && vtype(pending.settled) == kTypePromise;
-    if (inherits && vtype(esm_evaluation_promise(mod->namespace_obj)) != kTypePromise)
-      js_set_slot_wb(js, mod->namespace_obj, SLOT_MODULE_EVALUATION, pending.settled);
-  }
-  
-  free(pending.promises);
-  return result;
-}
-
-static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
-  ant_value_t failure = Ant_Value_Undefined;
-  if (esm_evaluation_settlement(js, mod->namespace_obj, &failure) == JS_PROMISE_REJECTED) return js_throw(js, failure);
-  if (mod->status != ESM_MODULE_UNLOADED) return mod->namespace_obj;
-
-  mod->status = ESM_MODULE_LOADING;
-
-  if (js->modules.sealed && !mod->embedded_code) {
-    ant_value_t hosted = esm_hosted_load(js, mod);
-    if (vtype(hosted) != kTypeUndefined) return hosted;
-  }
-
-  switch (mod->kind) {
-    case ESM_MODULE_KIND_JSON:
-    case ESM_MODULE_KIND_TEXT:
-    case ESM_MODULE_KIND_IMAGE:
-      return esm_complete_value_module(js, mod, esm_load_value_module(js, mod, require_module), require_module);
-    case ESM_MODULE_KIND_NATIVE: {
-      ant_value_t ns = esm_make_namespace_object(js);
-      mod->namespace_obj = ns;
-      
-      ant_value_t module_ctx = js_create_module_context(js, mod->resolved_path, false);
-      if (is_err(module_ctx)) {
-        mod->status = ESM_MODULE_UNLOADED;
-        return module_ctx;
-      }
-      
-      js_module_ctx_link_namespace(js, module_ctx, ns);
-      ant_value_t native_exports = napi_load_native_module(js, mod->resolved_path, ns, require_module);
-      
-      if (is_err(native_exports)) {
-        mod->status = ESM_MODULE_UNLOADED;
-        return native_exports;
-      }
-      
-      return esm_complete_namespace_module(js, mod, ns);
-    }
-    case ESM_MODULE_KIND_ASSET:
-      mod->status = ESM_MODULE_UNLOADED;
-      return js_mkerr(js, "Bundle asset is not a module: %s", mod->resolved_path);
-    case ESM_MODULE_KIND_NONE:
-    case ESM_MODULE_KIND_CODE:
-    case ESM_MODULE_KIND_URL: break;
-  }
-
+static ant_value_t esm_read_module_code(ant_t *js, esm_module_t *mod, char **code, size_t *len) {
   char *content = NULL;
   size_t size = 0;
 
   if (mod->embedded_code) {
     content = (char *)malloc(mod->embedded_code_len + 1);
     if (!content) {
-      mod->status = ESM_MODULE_UNLOADED;
       return js_mkerr(js, "OOM loading bundled module");
     }
     memcpy(content, mod->embedded_code, mod->embedded_code_len);
@@ -2628,7 +2246,6 @@ static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t req
   } else if (mod->kind == ESM_MODULE_KIND_URL && esm_is_data_url(mod->resolved_path)) {
     content = esm_parse_data_url(mod->resolved_path, &size);
     if (!content) {
-      mod->status = ESM_MODULE_UNLOADED;
       return js_mkerr(js, "Cannot parse data URL module");
     }
   } else if (mod->kind == ESM_MODULE_KIND_URL) {
@@ -2639,7 +2256,6 @@ static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t req
       char *error = NULL;
       content = esm_fetch_url(js, mod->resolved_path, &size, &error);
       if (!content) {
-        mod->status = ESM_MODULE_UNLOADED;
         ant_value_t err = js_mkerr(js, "Cannot fetch module %s: %s", mod->resolved_path, error ? error : "unknown error");
         if (error) free(error);
         return err;
@@ -2651,7 +2267,6 @@ static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t req
     esm_file_data_t file;
     ant_value_t err = esm_read_file(js, mod->resolved_path, "module", &file);
     if (is_err(err)) {
-      mod->status = ESM_MODULE_UNLOADED;
       return err;
     }
     content = file.data;
@@ -2666,7 +2281,6 @@ static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t req
     
     if (!clean) {
       free(content);
-      mod->status = ESM_MODULE_UNLOADED;
       return js_mkerr(js, "OOM loading module");
     }
     
@@ -2678,116 +2292,264 @@ static ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t req
   size_t js_len = size;
   const char *strip_detail = NULL;
 
-  if (!mod->embedded_code || mod->owns_embedded) {
-  int strip_result = strip_typescript_inplace(
-    &content, size, mod->resolved_path, 
-    &js_len, &strip_detail
-  );
-
+  bool strips = !mod->embedded_code || mod->owns_embedded;
+  int strip_result = strips ? strip_typescript_inplace(&content, size, mod->resolved_path, &js_len, &strip_detail) : 0;
   if (strip_result < 0) {
-    ant_value_t err = js_mkerr(
-      js, "TypeScript error: strip failed (%d): %s",
-      strip_result, strip_detail
-    );
-    
+    ant_value_t err = js_mkerr(js, "TypeScript error: strip failed (%d): %s", strip_result, strip_detail);
     free(content);
-    mod->status = ESM_MODULE_UNLOADED;
-    
     return err;
-  }}
-  
-  char *js_code = content;
-  if (mod->format == MODULE_EVAL_FORMAT_UNKNOWN)
-    mod->format = esm_decide_module_format(js, mod->resolved_path);
-
-  esm_module_record_t record;
-  ant_value_t parse_res = esm_parse_module_record(
-    js, mod->resolved_path, js_code, js_len,
-    &mod->format, &record
-  );
-  if (is_err(parse_res)) {
-    free(content);
-    mod->status = ESM_MODULE_UNLOADED;
-    return parse_res;
   }
 
-  ant_value_t ns = esm_make_namespace_object(js);
-  mod->namespace_obj = ns;
-
-  const char *prev_filename = js->filename;
-  ant_module_t eval_ctx;
-  
-  ant_value_t prep_res = esm_prepare_eval_ctx(
-    js, mod->resolved_path, ns, mod->format,
-    esm_is_main_path(js, mod->resolved_path), 
-    prev_filename, &eval_ctx
-  );
-  
-  if (is_err(prep_res)) {
-    esm_module_record_cleanup(js, &record);
-    free(content);
-    mod->status = ESM_MODULE_UNLOADED;
-    return prep_res;
-  }
-
-  bool deferred = false;
-  bool is_esm = record.is_esm;
-  ant_value_t result = Ant_Value_Undefined;
-  
-  if (is_esm) result = esm_evaluate_esm_record(js, mod, &record, &eval_ctx, content, js_len, &deferred);
-  else {
-    esm_module_record_cleanup(js, &record);
-    js_set_filename(js, mod->resolved_path);
-    js_module_eval_ctx_push(js, &eval_ctx);
-
-    result = esm_eval_module_with_format(
-      js, mod->resolved_path, js_code,
-      js_len, ns, &mod->format, require_module
-    );
-
-    free(content);
-    result = esm_handle_module_promise(js, ns, result);
-    js_module_eval_ctx_pop(js, &eval_ctx);
-    js_set_filename(js, prev_filename);
-  }
-
-  if (is_err(result)) {
-    mod->status = ESM_MODULE_UNLOADED;
-    ant_esm_state_t *state = js->modules.state;
-    if (state && state->require_async) return result;
-    return is_esm ? esm_record_evaluation_failure(js, ns, result) : result;
-  }
-  
-  return deferred ? ns : esm_complete_namespace_module(js, mod, ns);
+  *code = content;
+  *len = js_len;
+  return Ant_Value_Undefined;
 }
 
-ant_value_t esm_get_or_load_ex(
-  ant_t *js,
-  const char *specifier,
-  const char *resolved_path,
-  const char *module_key,
-  ant_module_format_t format,
-  const uint8_t *embedded_code,
-  size_t embedded_code_len,
-  bool copy_embedded,
-  esm_module_kind_t kind_hint
-) {
-  esm_module_t *mod = esm_find_module(js, module_key);
-  if (!mod) {
-    mod = esm_create_module(
-      js,
-      specifier,
-      resolved_path,
-      module_key,
-      format,
-      embedded_code,
-      embedded_code_len,
-      copy_embedded,
-      kind_hint
-    );
-    if (!mod) return js_mkerr(js, "Cannot create module");
+static ant_value_t esm_load_source(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
+  if (mod->source) {
+    char *code = mod->source;
+    mod->source = NULL;
+    return esm_adopt_source(js, mod, code, mod->source_len);
   }
-  return esm_load_module(js, mod, Ant_Value_Undefined);
+
+  if (js->modules.sealed && !mod->embedded_code) {
+    ant_value_t hosted = esm_hosted_load(js, mod);
+    if (vtype(hosted) != kTypeUndefined) return hosted;
+  }
+
+  switch (mod->kind) {
+    case ESM_MODULE_KIND_JSON:
+    case ESM_MODULE_KIND_TEXT:
+    case ESM_MODULE_KIND_IMAGE:
+      return esm_complete_value_module(js, mod, esm_load_value_module(js, mod, require_module), require_module);
+    case ESM_MODULE_KIND_NATIVE:
+      mod->namespace_obj = esm_make_namespace_object(js);
+      return esm_prepare_module_ctx(js, mod);
+    case ESM_MODULE_KIND_ASSET:
+      return js_mkerr(js, "Bundle asset is not a module: %s", mod->resolved_path);
+    case ESM_MODULE_KIND_NONE:
+    case ESM_MODULE_KIND_CODE:
+    case ESM_MODULE_KIND_URL: break;
+  }
+
+  char *code = NULL;
+  size_t len = 0;
+  ant_value_t read = esm_read_module_code(js, mod, &code, &len);
+  if (is_err(read)) return read;
+
+  if (mod->format == MODULE_EVAL_FORMAT_UNKNOWN) mod->format = esm_decide_module_format(js, mod->resolved_path);
+  return esm_adopt_source(js, mod, code, len);
+}
+
+static ant_value_t esm_load_graph(ant_t *js, esm_loading_t *loading, esm_module_t *mod, ant_value_t require_module);
+
+static ant_value_t esm_load_requests(ant_t *js, esm_loading_t *loading, esm_module_t *mod) {
+  esm_record_t *record = mod->record;
+  bool prepared = false;
+
+  for (int i = 0; i < record->request_count; i++) {
+    esm_request_t *request = &record->requests[i];
+    if (!prepared && esm_registry_specifier(request->specifier.str)) {
+      esm_prepare_registry_requests(js, mod, i);
+      prepared = true;
+    }
+
+    ant_value_t result = esm_resolve_request(js, mod, request);
+    if (is_err(result)) return result;
+
+    esm_module_t *required = request->module;
+    if (!required) continue;
+    if (required->status == ESM_MODULE_UNLOADED) {
+      result = esm_load_graph(js, loading, required, Ant_Value_Undefined);
+      if (is_err(result)) return result;
+    }
+
+    bool on_stack = required->status == ESM_MODULE_LOADING && required->evaluation == loading->id && required->dfs_index >= 0;
+    if (!on_stack) continue;
+    if (required == mod) mod->cyclic = true;
+    if (required->dfs_ancestor < mod->dfs_ancestor) mod->dfs_ancestor = required->dfs_ancestor;
+  }
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t esm_load_graph(ant_t *js, esm_loading_t *loading, esm_module_t *mod, ant_value_t require_module) {
+  mod->status = ESM_MODULE_LOADING;
+  mod->evaluation = 0;
+  if (!esm_module_list_push(&loading->created, mod)) return js_mkerr(js, "oom");
+
+  ant_value_t loaded = esm_load_source(js, mod, require_module);
+  if (is_err(loaded)) return loaded;
+  if (!mod->record) {
+    if (mod->status == ESM_MODULE_LOADING) mod->status = ESM_MODULE_LINKED;
+    return Ant_Value_Undefined;
+  }
+
+  mod->evaluation = loading->id;
+  mod->dfs_index = mod->dfs_ancestor = loading->index++;
+  if (!esm_module_list_push(&loading->stack, mod)) return js_mkerr(js, "oom");
+
+  loaded = esm_load_requests(js, loading, mod);
+  if (is_err(loaded)) return loaded;
+  if (!esm_module_list_push(&loading->records, mod)) return js_mkerr(js, "oom");
+  if (mod->dfs_ancestor != mod->dfs_index) return Ant_Value_Undefined;
+
+  bool cyclic = loading->stack.items[loading->stack.count - 1] != mod;
+  esm_module_t *member;
+  do {
+    member = loading->stack.items[--loading->stack.count];
+    member->dfs_index = -1;
+    member->cyclic |= cyclic;
+  } while (member != mod);
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t esm_split_module(ant_t *js, esm_module_t *mod) {
+  esm_record_t *record = mod->record;
+  const char *code = record->func->source;
+  size_t len = (size_t)record->func->source_len;
+
+  code_arena_mark_t mark = parse_arena_mark(js);
+  sv_ast_t *program = sv_parse(js, code, (ant_offset_t)len, SV_PARSE_MODULE, false);
+  js->modules.split_instantiation = true;
+  sv_func_t *func = program ? esm_compile_program(js, program, code, len) : NULL;
+  js->modules.split_instantiation = false;
+  parse_arena_rewind(js, mark);
+
+  if (!func) return esm_compile_error(js);
+  record->func = func;
+  return esm_instantiate_module(js, mod);
+}
+
+static void esm_unload_module(esm_module_t *mod) {
+  if (mod->status == ESM_MODULE_LOADED) return;
+  esm_record_free(mod->record);
+  free(mod->source);
+  mod->record = NULL;
+  mod->source = NULL;
+  mod->cyclic = false;
+  mod->status = ESM_MODULE_UNLOADED;
+  mod->namespace_obj = mod->module_ctx = Ant_Value_Undefined;
+}
+
+static ant_value_t esm_prepare_module(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
+  if (mod->status != ESM_MODULE_UNLOADED) return Ant_Value_Undefined;
+
+  esm_loading_t loading = { .id = ++esm_state(js)->graph_visit };
+  ant_value_t result = esm_load_graph(js, &loading, mod, require_module);
+  if (!is_err(result)) result = esm_link_modules(js, &loading.records);
+
+  for (int i = 0; !is_err(result) && i < loading.records.count; i++) {
+    esm_module_t *record = loading.records.items[i];
+    if (record->cyclic && record->record->exports_function) result = esm_split_module(js, record);
+  }
+
+  if (is_err(result))
+    for (int i = 0; i < loading.created.count; i++) esm_unload_module(loading.created.items[i]);
+
+  free(loading.stack.items);
+  free(loading.created.items);
+  free(loading.records.items);
+  return result;
+}
+
+static ant_value_t esm_evaluate_commonjs(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
+  ant_module_t eval_ctx = {
+    .module_ns = mod->namespace_obj,
+    .module_ctx = mod->module_ctx,
+    .prev_import_meta_prop = Ant_Value_Undefined,
+    .format = MODULE_EVAL_FORMAT_CJS,
+  };
+
+  const char *previous = js->filename;
+  js_set_filename(js, mod->resolved_path);
+  js_module_eval_ctx_push(js, &eval_ctx);
+
+  char *source = mod->source;
+  mod->source = NULL;
+  ant_value_t result = esm_load_commonjs_module(js, mod->resolved_path, source, mod->source_len, mod->namespace_obj, require_module);
+  free(source);
+
+  js_module_eval_ctx_pop(js, &eval_ctx);
+  js_set_filename(js, previous);
+  return result;
+}
+
+ant_value_t esm_evaluate_synthetic(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
+  if (mod->status == ESM_MODULE_UNLOADED) {
+    ant_value_t prepared = esm_prepare_module(js, mod, require_module);
+    if (is_err(prepared)) return prepared;
+  }
+  if (mod->status != ESM_MODULE_LINKED) return Ant_Value_Undefined;
+
+  mod->status = ESM_MODULE_EVALUATING;
+  ant_value_t result = mod->kind == ESM_MODULE_KIND_NATIVE
+    ? napi_load_native_module(js, mod->resolved_path, mod->namespace_obj, require_module)
+    : esm_evaluate_commonjs(js, mod, require_module);
+
+  if (is_err(result)) {
+    esm_unload_module(mod);
+    return result;
+  }
+  esm_finish_namespace(js, mod);
+  mod->status = ESM_MODULE_LOADED;
+  return result;
+}
+
+ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
+  ant_value_t result = esm_prepare_module(js, mod, require_module);
+  if (is_err(result)) return result;
+
+  bool required = is_object_type(require_module);
+  if (required && esm_graph_is_async(js, mod)) return esm_require_async_module_error(js);
+
+  bool started = mod->status == ESM_MODULE_LINKED;
+  result = esm_evaluate(js, mod, require_module);
+  if (is_err(result)) return result;
+
+  ant_value_t promise = esm_module_promise(mod);
+  if (vtype(promise) != kTypePromise) return mod->namespace_obj;
+  if (!started || js->modules.state->dynamic_import_depth > 0) js_mark_promise_handled(js, promise);
+  else js_run_event_loop(js);
+  return mod->namespace_obj;
+}
+
+// Evaluates source against a namespace its caller owns, outside of the module map.
+ant_value_t js_esm_eval_module_source(
+  ant_t *js, const char *resolved_path, const char *js_code, size_t js_len, ant_value_t ns
+) {
+  if (js->modules.sealed && esm_has_builtin_scheme(resolved_path))
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Module key '%s' is reserved for a built-in module", resolved_path);
+
+  ant_esm_state_t *state = esm_state(js);
+  esm_module_t *mod = state ? esm_allocate_module(resolved_path, resolved_path, NULL) : NULL;
+  char *code = mod ? malloc(js_len + 1) : NULL;
+  if (!code) {
+    if (mod) esm_free_module(mod);
+    return js_mkerr(js, "oom");
+  }
+  memcpy(code, js_code, js_len);
+  code[js_len] = '\0';
+
+  mod->is_main = js->modules.module_stack == NULL;
+  mod->namespace_obj = ns;
+  mod->format = esm_decide_module_format(js, resolved_path);
+  mod->source = code;
+  mod->source_len = js_len;
+  esm_detach_module(state, mod);
+
+  ant_value_t result = esm_prepare_module(js, mod, Ant_Value_Undefined);
+  if (!is_err(result)) result = esm_evaluate(js, mod, Ant_Value_Undefined);
+  if (!mod->failed && !mod->async_order) esm_forget_detached(state, mod);
+  return result;
+}
+
+ant_value_t esm_obtain_module(
+  ant_t *js, const char *specifier, const char *resolved_path, const char *module_key,
+  ant_module_format_t format, const uint8_t *source, size_t source_len,
+  esm_module_kind_t kind_hint, esm_module_t **module
+) {
+  *module = esm_create_module(js, specifier, resolved_path, module_key, format, source, source_len, true, kind_hint);
+  return *module ? Ant_Value_Undefined : js_mkerr(js, "Cannot create module");
 }
 
 bool js_esm_bundle_active(ant_t *js) {
@@ -2824,58 +2586,17 @@ const char *esm_default_base_path(ant_t *js) {
   return (active && active[0]) ? active : ".";
 }
 
-static ant_value_t esm_import_type_check(ant_t *js, ant_value_t attrs, const char *display, bool is_json) {
-  if (!is_object_type(attrs)) return Ant_Value_Undefined;
-  ant_value_t type = js_get(js, attrs, "type");
-  if (is_err(type) || vtype(type) != kTypeString) return is_err(type) ? type : Ant_Value_Undefined;
-
-  size_t type_len = 0;
-  const char *type_str = js_getstr(js, type, &type_len);
-  if (!type_str) return Ant_Value_Undefined;
-  
-  if (type_len != 4 || memcmp(type_str, "json", 4) != 0) return js_mkerr_typed(
-    js, JS_ERR_TYPE, 
-    "Import attribute \"type\" with value \"%.*s\" is not supported", 
-    (int)type_len, type_str
-  );
-
-  if (!display || is_json) return Ant_Value_Undefined;
-  return js_mkerr_typed(js, JS_ERR_TYPE, "Module \"%s\" is not of type \"json\"", display);
-}
-
-static ant_value_t esm_import_target(ant_t *js, const esm_target_t *target, const char *base_path, ant_value_t attrs) {
-  ant_value_t checked = Ant_Value_Undefined;
-
-  switch (target->kind) {
-    case ESM_TARGET_MISSING:
-      return esm_import_not_found_error(js, target->specifier, esm_referrer_path(js, base_path));
-
-    case ESM_TARGET_BUILTIN:
-      checked = esm_import_type_check(js, attrs, target->specifier, false);
-      if (is_err(checked)) return checked;
-      break;
-
-    case ESM_TARGET_MODULE:
-      checked = esm_import_type_check(js, attrs, target->path, esm_classify_module_kind(target->path) == ESM_MODULE_KIND_JSON);
-      if (is_err(checked)) return checked;
-      break;
-
-    case ESM_TARGET_NAMESPACE: break;
-  }
-
-  return esm_load_target(js, target);
-}
-
 static ant_value_t esm_import_cstr_attrs(
-  ant_t *js, const char *specifier, size_t spec_len, 
-  const char *base_path, ant_value_t attrs, int flags
+  ant_t *js, const char *specifier, size_t spec_len, const char *base_path,
+  ant_value_t attrs, int flags, esm_module_t **module
 ) {
+  *module = NULL;
   ant_value_t type_err = esm_import_type_check(js, attrs, NULL, true);
   if (is_err(type_err)) return type_err;
 
   if (esm_hooks_present(js)) {
     bool handled = false;
-    ant_value_t ns = esm_import_via_hooks(js, specifier, spec_len, base_path, attrs, false, &handled);
+    ant_value_t ns = esm_import_via_hooks(js, specifier, spec_len, base_path, attrs, false, &handled, module);
     if (handled) return ns;
   }
 
@@ -2883,7 +2604,7 @@ static ant_value_t esm_import_cstr_attrs(
   ant_value_t ns = esm_locate(js, specifier, spec_len, base_path, flags | esm_referrer_trust(js, base_path), &target);
   if (is_err(ns)) return ns;
 
-  ns = esm_import_target(js, &target, base_path, attrs);
+  ns = esm_import_target(js, &target, base_path, attrs, module);
   esm_target_free(&target);
 
   return ns;
@@ -3069,12 +2790,7 @@ static ant_value_t esm_require_file(ant_t *js, const char *specifier, const char
     js, specifier, resolved_path, module_key,
     MODULE_EVAL_FORMAT_UNKNOWN, NULL, 0, false, ESM_MODULE_KIND_NONE
   );
-  ant_esm_state_t *state = js->modules.state;
-  if (state) state->require_depth++;
   ns = loaded_mod ? esm_load_module(js, loaded_mod, entry) : js_mkerr(js, "Cannot create module");
-  if (state && --state->require_depth == 0) state->require_async = false;
-  
-  if (!is_err(ns) && vtype(esm_evaluation_promise(ns)) == kTypePromise) ns = esm_require_async_module_error(js);
   
   if (is_err(ns)) {
     js_delete_prop(js, esm_require_cache(js), resolved_path, strlen(resolved_path));
@@ -3123,8 +2839,9 @@ static ant_value_t esm_require_target(ant_t *js, const esm_target_t *target) {
 ant_value_t esm_require_cstr(ant_t *js, const char *specifier, size_t spec_len, const char *base_path, int flags) {
   if (esm_hooks_present(js)) {
     bool handled = false;
-    ant_value_t ns = esm_import_via_hooks(js, specifier, spec_len, base_path, Ant_Value_Undefined, true, &handled);
-    if (handled) return ns;
+    esm_module_t *module = NULL;
+    ant_value_t ns = esm_import_via_hooks(js, specifier, spec_len, base_path, Ant_Value_Undefined, true, &handled, &module);
+    if (handled) return module ? esm_load_module(js, module, Ant_Value_Undefined) : ns;
   }
 
   esm_target_t target;
@@ -3138,10 +2855,15 @@ ant_value_t esm_require_cstr(ant_t *js, const char *specifier, size_t spec_len, 
 }
 
 ant_value_t js_esm_import_sync_cstr(ant_t *js, const char *specifier, size_t spec_len) {
-  return esm_import_cstr_attrs(js, specifier, spec_len, NULL, Ant_Value_Undefined, ESM_LOCATE_TRUSTED);
+  esm_module_t *module = NULL;
+  ant_value_t ns = esm_import_cstr_attrs(js, specifier, spec_len, NULL, Ant_Value_Undefined, ESM_LOCATE_TRUSTED, &module);
+  return module ? esm_load_module(js, module, Ant_Value_Undefined) : ns;
 }
 
-static ant_value_t esm_import_from_attrs(ant_t *js, ant_value_t specifier, const char *base_path, ant_value_t attrs) {
+static ant_value_t esm_import_from_attrs(
+  ant_t *js, ant_value_t specifier, const char *base_path, ant_value_t attrs, esm_module_t **module
+) {
+  *module = NULL;
   if (vtype(specifier) != kTypeString)
     return js_mkerr(js, "import() requires a string specifier");
 
@@ -3149,47 +2871,54 @@ static ant_value_t esm_import_from_attrs(ant_t *js, ant_value_t specifier, const
   ant_offset_t spec_off = vstr(js, specifier, &spec_len);
   const char *spec_str = (const char *)(uintptr_t)(spec_off);
 
-  return esm_import_cstr_attrs(js, spec_str, (size_t)spec_len, base_path, attrs, 0);
+  return esm_import_cstr_attrs(js, spec_str, (size_t)spec_len, base_path, attrs, 0, module);
+}
+
+static ant_value_t esm_import_sync(ant_t *js, ant_value_t specifier, const char *base_path, ant_value_t attrs) {
+  esm_module_t *module = NULL;
+  ant_value_t ns = esm_import_from_attrs(js, specifier, base_path, attrs, &module);
+  return module ? esm_load_module(js, module, Ant_Value_Undefined) : ns;
 }
 
 ant_value_t js_esm_import_sync_from(ant_t *js, ant_value_t specifier, const char *base_path) {
-  return esm_import_from_attrs(js, specifier, base_path, Ant_Value_Undefined);
+  return esm_import_sync(js, specifier, base_path, Ant_Value_Undefined);
 }
 
 ant_value_t js_esm_import_sync(ant_t *js, ant_value_t specifier) {
   return js_esm_import_sync_from(js, specifier, NULL);
 }
 
-ant_value_t js_esm_import_sync_typed(ant_t *js, ant_value_t specifier, const char *type, size_t type_len) {
+// A linked module already holds what its import declarations load, in source order.
+ant_value_t js_esm_import_declared(ant_t *js, ant_value_t specifier, const sv_atom_t *type) {
+  const ant_module_t *ctx = js->modules.module_stack;
+  esm_record_t *record = ctx ? ctx->record : NULL;
+  if (record && vtype(specifier) == kTypeUndefined) return record->gate;
+  if (record) return esm_request_namespace(js, &record->requests[record->import_requests[record->import_cursor++]]);
+
   GC_ROOT_SCOPE(root_mark, js);
-  ant_value_t attrs = Ant_Object_CreateBare(js);
-  
+  ant_value_t attrs = Ant_Value_Undefined;
   GC_ROOT_PIN(js, attrs);
-  js_set(js, attrs, "type", js_mkstr(js, type, type_len));
-  
-  ant_value_t ns = esm_import_from_attrs(js, specifier, NULL, attrs);
-  
-  return ns;
+  if (type) {
+    attrs = Ant_Object_CreateBare(js);
+    js_set(js, attrs, "type", js_mkstr(js, type->str, type->len));
+  }
+  return esm_import_sync(js, specifier, NULL, attrs);
 }
 
 ant_value_t js_esm_import_dynamic_ex(ant_t *js, ant_value_t specifier, const char *base_path, ant_value_t attrs, ant_value_t *out_tla_promise) {
   *out_tla_promise = Ant_Value_Undefined;
-  ant_esm_state_t *st = esm_state(js);
-  
-  uint32_t evaluations = st ? st->evaluation_count : 0;
-  if (st) st->dynamic_import_depth++;
-  
-  ant_value_t ns = esm_import_from_attrs(js, specifier, base_path, attrs);
-  if (st) st->dynamic_import_depth--;
-  
+  esm_module_t *module = NULL;
+  ant_value_t ns = esm_import_from_attrs(js, specifier, base_path, attrs, &module);
+  if (!module) return ns;
+
+  ant_esm_state_t *state = js->modules.state;
+  state->dynamic_import_depth++;
+  ns = esm_load_module(js, module, Ant_Value_Undefined);
+  state->dynamic_import_depth--;
   if (is_err(ns)) return ns;
-  ant_value_t evaluation = esm_evaluation_promise(ns);
 
-  bool settled_earlier =
-    st && st->evaluation_count == evaluations &&
-    js_promise_get_settlement(js, evaluation, NULL) == JS_PROMISE_FULFILLED;
-
-  if (!settled_earlier) *out_tla_promise = evaluation;
+  ant_value_t promise = esm_module_promise(module);
+  if (js_promise_get_settlement(js, promise, NULL) == JS_PROMISE_PENDING) *out_tla_promise = promise;
   return ns;
 }
 
@@ -3233,15 +2962,30 @@ ant_value_t js_esm_make_file_url(ant_t *js, const char *path) {
   return js_encodeURI(js, &raw_val, 1, Ant_Value_Undefined, Ant_Value_Undefined, Ant_Value_Undefined);
 }
 
-void gc_mark_esm(ant_t *js, gc_mark_fn mark) {
-ant_esm_state_t *st = js->modules.state;
-if (!st) return;
-
-esm_module_t *mod = NULL, *tmp = NULL;
-HASH_ITER(hh, st->modules, mod, tmp) {
+static void gc_mark_module(ant_t *js, const esm_module_t *mod, gc_mark_fn mark) {
   mark(js, mod->namespace_obj);
   mark(js, mod->default_export);
-}}
+  mark(js, mod->module_ctx);
+  mark(js, mod->error);
+  mark(js, mod->promise);
+
+  const esm_record_t *record = mod->record;
+  if (!record) return;
+  mark(js, record->gate);
+  mark(js, record->started);
+  for (int i = 0; i < record->request_count; i++)
+    if (!record->requests[i].module) mark(js, record->requests[i].ns);
+}
+
+void gc_mark_esm(ant_t *js, gc_mark_fn mark) {
+  ant_esm_state_t *st = js->modules.state;
+  if (!st) return;
+
+  esm_module_t *mod = NULL, *tmp = NULL;
+  HASH_ITER(hh, st->modules, mod, tmp) gc_mark_module(js, mod, mark);
+  for (mod = st->detached; mod; mod = mod->next_detached)
+    if (mod->status != ESM_MODULE_LOADED) gc_mark_module(js, mod, mark);
+}
 
 static ant_value_t esm_resolved_url(ant_t *js, const char *path) {
   if (js->modules.sealed || esm_is_url(path)) return js_mkstr(js, path, strlen(path));

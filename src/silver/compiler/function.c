@@ -551,6 +551,7 @@ sv_func_t *compile_function_body(
     should_emit_module_static_declarations(&comp, ast_body(node));
   if (emitted_static_declarations)
     compile_module_static_declaration_prologue(&comp, ast_args(ast_body(node)));
+  if (emitted_static_declarations && comp.js->modules.split_instantiation) emit_module_instantiation_split(&comp);
 
   if (ast_body(node) && ast_body(node)->type == N_BLOCK) {
     sv_decl_names_t params;
@@ -576,11 +577,6 @@ sv_func_t *compile_function_body(
   }
 
   if (return_landing) pop_loop(&comp);
-
-  for (int i = 0; i < comp.deferred_export_count; i++) {
-    sv_deferred_export_t *e = &comp.deferred_exports[i];
-    compile_export_emit(&comp, e->name, e->len);
-  }
 
   if (body_has_using) using_scope_end(&comp, &body_using);
   

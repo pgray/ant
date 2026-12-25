@@ -1917,17 +1917,17 @@ L_IMPORT: {
 }
 
 L_IMPORT_SYNC: {
-  VM_CHECK(sv_op_import_sync(vm, js));
+  VM_CHECK(sv_op_import_sync(vm, js, NULL));
   NEXT(OP_IMPORT_SYNC);
 }
 
 L_IMPORT_SYNC_TYPE: {
-  VM_CHECK(sv_op_import_sync_type(vm, js, func, ip));
+  VM_CHECK(sv_op_import_sync(vm, js, &func->atoms[sv_get_u32(ip + 1)]));
   NEXT(OP_IMPORT_SYNC_TYPE);
 }
 
 L_IMPORT_DEFAULT: {
-  sv_op_import_default(vm, js);
+  VM_CHECK(sv_op_import_default(vm, js));
   NEXT(OP_IMPORT_DEFAULT);
 }
 
@@ -1939,11 +1939,6 @@ L_IMPORT_NAMED: {
 L_EXPORT: {
   VM_CHECK(sv_op_export(vm, js, frame, func, ip));
   NEXT(OP_EXPORT);
-}
-
-L_EXPORT_ALL: {
-  VM_CHECK(sv_op_export_all(vm, js));
-  NEXT(OP_EXPORT_ALL);
 }
 
 #define WITH_TRY(op, fn) {                                              \

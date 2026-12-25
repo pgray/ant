@@ -8,7 +8,7 @@ ant_value_t sv_eval_read_import(
   ant_t *js, ant_value_t value, const char *name, uint32_t len, bool is_default
 ) {
   return is_default 
-    ? sv_import_default_value(value) 
+    ? sv_import_default_value(js, value) 
     : sv_import_named_value(js, value, name, len);
 }
 

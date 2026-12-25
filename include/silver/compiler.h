@@ -155,11 +155,6 @@ typedef struct {
 } sv_patch_list_t;
 
 typedef struct {
-  const char *name;
-  uint32_t len;
-} sv_deferred_export_t;
-
-typedef struct {
   int stack_local;
   int stash_local;
   int scope_depth;
@@ -468,10 +463,6 @@ typedef struct sv_compiler {
 
   sv_type_info_t *slot_types;
   int slot_type_cap;
-
-  sv_deferred_export_t *deferred_exports;
-  int deferred_export_count;
-  int deferred_export_cap;
 
   const_dedup_entry_t *const_dedup;
   sv_line_table_t *line_table;

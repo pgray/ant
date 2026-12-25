@@ -23,11 +23,11 @@ struct ant_esm_state {
   int module_count;
   int active_condition_count;
   int dynamic_import_depth;
-  int require_depth;
   
   esm_resolve_failure_t resolve_failure;
-  uint32_t evaluation_count;
-  bool require_async;
+  struct esm_module *detached;
+  uint64_t async_order;
+  uint32_t graph_visit;
 };
 
 ant_esm_state_t *esm_state(ant_t *js);

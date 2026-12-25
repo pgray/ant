@@ -25,8 +25,13 @@ typedef enum {
 typedef enum {
   ESM_MODULE_UNLOADED,
   ESM_MODULE_LOADING,
+  ESM_MODULE_LINKED,
+  ESM_MODULE_EVALUATING,
+  ESM_MODULE_EVALUATING_ASYNC,
   ESM_MODULE_LOADED,
 } esm_module_status_t;
+
+typedef struct esm_record esm_record_t;
 
 typedef struct esm_module {
   char *path;
@@ -40,13 +45,36 @@ typedef struct esm_module {
   
   ant_value_t namespace_obj;
   ant_value_t default_export;
+  ant_value_t module_ctx;
+  ant_value_t error;
+  ant_value_t promise;
   UT_hash_handle hh;
+  
+  char *source;
+  size_t source_len;
+  esm_record_t *record;
+  
+  struct esm_module *cycle_root;
+  struct esm_module **async_parents;
+  struct esm_module *next_detached;
+  uint64_t async_order;
+  uint32_t evaluation;
+  uint32_t visit;
+  int async_parent_count;
+  int async_parent_cap;
+  int pending_dependencies;
+  int dfs_index;
+  int dfs_ancestor;
+  
   esm_module_kind_t kind;
   ant_module_format_t format;
   
   esm_module_status_t status;
   bool owns_embedded;
   bool builtin;
+  bool cyclic;
+  bool failed;
+  bool is_main;
 } esm_module_t;
 
 enum {
@@ -107,16 +135,19 @@ ant_value_t esm_read_file(
   esm_file_data_t *out
 );
 
-ant_value_t esm_get_or_load_ex(
+ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t require_module);
+void esm_finish_namespace(ant_t *js, esm_module_t *mod);
+
+ant_value_t esm_obtain_module(
   ant_t *js,
   const char *specifier,
   const char *resolved_path,
   const char *module_key,
   ant_module_format_t format,
-  const uint8_t *embedded_code,
-  size_t embedded_code_len,
-  bool copy_embedded,
-  esm_module_kind_t kind_hint
+  const uint8_t *source,
+  size_t source_len,
+  esm_module_kind_t kind_hint,
+  esm_module_t **module
 );
 
 ant_value_t esm_import_via_hooks(
@@ -126,5 +157,6 @@ ant_value_t esm_import_via_hooks(
   const char *base_path,
   ant_value_t attrs,
   bool is_require,
-  bool *handled
+  bool *handled,
+  esm_module_t **module
 );

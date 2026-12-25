@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esm/exports.h"
 #include "cfunc.h"
 #include "arrays.h"
 #include "props.h"
@@ -1115,6 +1116,11 @@ ant_value_t Ant_Object_HasOwn(
   if (root_key) GC_ROOT_PIN(js, key.js_key);
 
   ant_value_t result = object_has_own_key(js, obj, &key);
+  if (t == kTypeObject && !key.is_symbol && js_is_sealed_namespace(obj, js_obj_ptr(obj)) && result == Ant_Value_True) {
+    ant_value_t checked = esm_check_initialized(js, obj, intern_string(js, key.bytes, key.length));
+    if (is_err(checked)) result = checked;
+  }
+
   property_key_view_dispose(&key);
   if (root_key) GC_ROOT_RESTORE(js, root_mark);
   
@@ -1198,6 +1204,10 @@ static ant_value_t object_property_is_enumerable_key(
   
   ant_prop_loc_t off = lkp(js, as_obj, key_str, key_len);
   if (!off.obj) return missing_property_is_enumerable(js, as_obj, key);
+  if (js_is_sealed_namespace(as_obj, off.obj)) {
+    ant_value_t checked = esm_check_initialized(js, as_obj, prop_shape_meta(off)->key.interned);
+    if (is_err(checked)) return checked;
+  }
 
   const ant_shape_prop_t *prop_meta = prop_shape_meta(off);
   if (prop_meta && !js_obj_ptr(as_obj)->flags.is_exotic) {

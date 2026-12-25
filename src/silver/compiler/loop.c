@@ -147,7 +147,7 @@ static void compile_for_update(sv_compiler_t *c, sv_ast_t *upd) {
     upd->type == N_UPDATE && ast_right(upd) && ast_right(upd)->type == N_IDENT &&
     (slot = resolve_local_slot(c, ast_str(ast_right(upd)), ast_len(ast_right(upd)))) >= 0 &&
     !c->locals[c->param_locals + slot].is_const &&
-    !c->locals[c->param_locals + slot].captured &&
+    !c->locals[c->param_locals + slot].captured && !c->locals[c->param_locals + slot].binding.exports &&
     !local_with_shadowed(c, ast_str(ast_right(upd)), ast_len(ast_right(upd)));
   if (!local_step) {
     compile_expr(c, upd);
@@ -232,6 +232,7 @@ static void compile_for_each_assign_target(sv_compiler_t *c, sv_ast_t *lhs) {
         loc = add_local(c, ast_str(target), ast_len(target), is_const, c->scope_depth);
       }
       emit_put_local(c, loc);
+      emit_local_export_writes(c, loc);
     } else {
       if (lhs->var_kind == SV_VAR_VAR) {
         compile_lhs_set(c, target, false);
@@ -307,6 +308,7 @@ static void compile_for_each(sv_compiler_t *c, sv_ast_t *node, bool is_for_of) {
         else {
           if (loc == -1) loc = add_local(c, ast_str(target), ast_len(target), false, c->scope_depth);
           emit_put_local(c, loc);
+          emit_local_export_writes(c, loc);
         }
       } else {
         compile_lhs_set(c, target, false);

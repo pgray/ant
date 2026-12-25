@@ -355,7 +355,8 @@ ant_value_t esm_import_via_hooks(
   const char *base_path,
   ant_value_t attrs,
   bool is_require,
-  bool *handled
+  bool *handled,
+  esm_module_t **module
 ) {
   *handled = false;
   GC_ROOT_SCOPE(root_mark, js);
@@ -446,9 +447,9 @@ ant_value_t esm_import_via_hooks(
   esm_module_t *cached = esm_find_module(js, cache_key);
   if (cached && cached->status != ESM_MODULE_UNLOADED) {
     *handled = true;
-    ant_value_t cached_ns = cached->namespace_obj;
+    *module = cached;
     free(fs_path);
-    return cached_ns;
+    return Ant_Value_Undefined;
   }
 
   ant_value_t loaded = esm_run_load_chain(js, &chain, top, url_val);
@@ -501,8 +502,7 @@ ant_value_t esm_import_via_hooks(
   if (!fs_path) {
     if (!source) return Ant_Value_Undefined;
     *handled = true;
-    ant_value_t ns = esm_get_or_load_ex(js, specifier, url, url, format, source, source_len, true, kind_hint);
-    return ns;
+    return esm_obtain_module(js, specifier, url, url, format, source, source_len, kind_hint, module);
   }
 
   if (kind_hint == ESM_MODULE_KIND_JSON || esm_is_json(fs_path)) format = MODULE_EVAL_FORMAT_UNKNOWN;
@@ -510,8 +510,8 @@ ant_value_t esm_import_via_hooks(
 
   *handled = true;
 
-  ant_value_t ns = esm_get_or_load_ex(js, specifier, fs_path, cache_key, format, source, source_len, true, kind_hint);
+  ant_value_t obtained = esm_obtain_module(js, specifier, fs_path, cache_key, format, source, source_len, kind_hint, module);
   free(fs_path);
 
-  return ns;
+  return obtained;
 }

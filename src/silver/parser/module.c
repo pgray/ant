@@ -1,6 +1,7 @@
 #include <string.h>
 
 #include "parser_internal.h"
+#include "utf8.h"
 
 static sv_ast_t *skip_import_stmt(sv_parser_t *p) {
   sv_parse_unexpected_token(p);
@@ -14,6 +15,14 @@ static bool import_binding_here(sv_parser_t *p) {
   uint32_t len = 0;
   const char *name = tok_ident_str(p, &len);
   return !is_eval_or_arguments_name(name, len) && !is_strict_reserved_name(name, len);
+}
+
+static sv_lex_string_t parse_string_module_name(sv_parser_t *p) {
+  sv_lex_string_t name = sv_lexer_str_literal(&p->lx);
+  p->lx.st.consumed = 1;
+  if (name.str && wtf8_has_lone_surrogate(name.str, name.len))
+    SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "String import and export names must not contain lone surrogates");
+  return name;
 }
 
 static void parse_import_attributes(sv_parser_t *p, sv_ast_t *decl) {
@@ -146,10 +155,9 @@ sv_ast_t *parse_import_stmt(sv_parser_t *p) {
       bool name_binds = false;
 
       if (p->lx.st.tok == TOK_STRING) {
-        sv_lex_string_t s = sv_lexer_str_literal(&p->lx);
+        sv_lex_string_t s = parse_string_module_name(p);
         import_name = s.str;
         import_len = s.len;
-        p->lx.st.consumed = 1;
       } else if (!(p->lx.st.tok >= TOK_IDENTIFIER && p->lx.st.tok < TOK_IDENT_LIKE_END)) {
         return skip_import_stmt(p);
       } else {
@@ -198,10 +206,9 @@ parse_from:
 static sv_ast_t *parse_export_name(sv_parser_t *p) {
   sv_lexer_next(&p->lx);
   if (p->lx.st.tok == TOK_STRING) {
-    sv_lex_string_t s = sv_lexer_str_literal(&p->lx);
     sv_ast_t *name = mk(N_IDENT);
+    sv_lex_string_t s = parse_string_module_name(p);
     ast_set_text(name, s.str, s.len);
-    p->lx.st.consumed = 1;
     return name;
   }
 
@@ -300,7 +307,9 @@ sv_ast_t *parse_export_stmt(sv_parser_t *p) {
   if (p->lx.st.tok == TOK_LBRACE) {
     decl->flags |= EX_NAMED;
     p->lx.st.consumed = 1;
+    bool string_local = false;
     while (sv_lexer_next(&p->lx) != TOK_RBRACE && p->lx.st.tok != TOK_EOF) {
+      string_local |= p->lx.st.tok == TOK_STRING;
       sv_ast_t *local_name = parse_export_name(p);
       if (!local_name) return decl;
 
@@ -338,7 +347,7 @@ sv_ast_t *parse_export_stmt(sv_parser_t *p) {
       decl->flags |= EX_FROM;
       p->lx.st.consumed = 1;
       parse_import_attributes(p, decl);
-    }
+    } else if (string_local) SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "A string can only name a local export with 'from'");
 
     consume_semicolon(p);
     return decl;

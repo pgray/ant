@@ -591,6 +591,7 @@ void compile_var_decl(sv_compiler_t *c, sv_ast_t *node) {
             int dep_base = c->types->dep_count;
             emit_put_local_typed(c, idx, infer_expr_type(c, ast_right(decl)), dep_base);
             c->types->dep_count = dep_base;
+            emit_local_export_writes(c, idx);
           } else compile_lhs_set(c, target, false);
         } else compile_lhs_set(c, target, false);
       }

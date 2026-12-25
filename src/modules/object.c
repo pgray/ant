@@ -1,6 +1,7 @@
 #include <compat.h> // IWYU pragma: keep
 #include <string.h>
 
+#include "esm/exports.h"
 #include "keys.h"
 #include "props.h"
 #include "cfunc.h"
@@ -949,6 +950,11 @@ static ant_value_t object_get_own_property_descriptor_keyed(
     writable = str_meta.writable;
     enumerable = str_meta.enumerable;
     configurable = str_meta.configurable;
+  }
+
+  if (has_getter && !is_sym && js_is_namespace_object(as_obj)) {
+    ant_value_t checked = esm_check_initialized(js, as_obj, intern_string(js, key_str, (size_t)key_len));
+    if (is_err(checked)) return checked;
   }
 
   if (has_getter || has_setter) return js_from_accessor_descriptor(

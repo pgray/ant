@@ -319,6 +319,7 @@ struct ant_isolate_t {
     ant_value_t entry;
     ant_module_loader_t loader;
     bool sealed;
+    bool split_instantiation;
   } modules;
 
   struct {

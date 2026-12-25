@@ -29,13 +29,13 @@ void hoist_lexical_decls(sv_compiler_t *c, const sv_ast_list_t *stmts);
 void hoist_lexical_pattern(sv_compiler_t *c, sv_ast_t *pat, bool is_const);
 void emit_annex_b_func_update(sv_compiler_t *c, sv_ast_t *node);
 
-void compile_export_emit(sv_compiler_t *c, const char *name, uint32_t len);
 void compile_module_static_declaration_prologue(sv_compiler_t *c, const sv_ast_list_t *list);
 
 void emit_closure(sv_compiler_t *c, int index);
 bool module_stmt_is_static_declaration(sv_ast_t *node);
 int split_param_binding(sv_compiler_t *c, int param_local);
 void collect_pattern_names(sv_ast_t *pat, sv_decl_names_t *out);
+void emit_module_instantiation_split(sv_compiler_t *c);
 bool should_emit_module_static_declarations(sv_compiler_t *c, sv_ast_t *body);
 
 static inline sv_ast_t *function_declaration(sv_ast_t *stmt) {

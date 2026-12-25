@@ -32,6 +32,7 @@
   X(SLOT_IMPORT_META)             \
   X(SLOT_MODULE_LOADING)          \
   X(SLOT_MODULE_EVALUATION)       \
+  X(SLOT_MODULE_ALIASES)          \
   X(SLOT_MAP)                     \
   X(SLOT_SET)                     \
   X(SLOT_PRIMITIVE)               \
