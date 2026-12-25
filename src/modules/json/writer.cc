@@ -36,7 +36,12 @@ json_write_t bigint(json_cycle_ctx *ctx) {
 
 json_write_t write_array(json_cycle_ctx *ctx, json_out_t *out, ant_value_t val, int depth) {
   ant_t *js = ctx->js;
-  ant_offset_t length = js_arr_len(js, val);
+  ant_offset_t length = 0;
+  ant_value_t checked = proxy_aware_length(js, val, &length);
+  if (is_err(checked)) {
+    json_capture_error(ctx, checked);
+    return JSON_W_ABORT;
+  }
 
   if (!json_out_char(out, '[')) return JSON_W_ABORT;
   HolderScope holder(ctx, val);
@@ -183,8 +188,15 @@ json_write_t write_value(
   if (plain && (plain->extra_slots || plain->flags.is_exotic)) {
     ant_value_t prim = js_get_slot(val, SLOT_PRIMITIVE);
     switch (vtype(prim)) {
-      case kTypeNumber: return json_out_number(out, Ant_Value_AsNumberUnchecked(prim)) ? JSON_W_OK : JSON_W_ABORT;
-      case kTypeString: return json_out_quoted(ctx->js, out, prim) ? JSON_W_OK : JSON_W_ABORT;
+      case kTypeNumber: {
+        double number = js_to_number(ctx->js, val);
+        if (Ant_Exception_Pending(ctx->js)) { json_capture_error(ctx, Ant_Exception_Current(ctx->js)); return JSON_W_ABORT; }
+        return json_out_number(out, number) ? JSON_W_OK : JSON_W_ABORT;
+      }
+      case kTypeString:
+        prim = js_tostring_val(ctx->js, val);
+        if (is_err(prim)) { json_capture_error(ctx, prim); return JSON_W_ABORT; }
+        return json_out_quoted(ctx->js, out, prim) ? JSON_W_OK : JSON_W_ABORT;
       case kTypeBool: return boolean(out, prim);
       case kTypeBigInt: return bigint(ctx);
 
@@ -220,11 +232,10 @@ json_write_t load_member(
 
   if (!meta || meta->type != ANT_SHAPE_KEY_STRING || meta->key.interned != key.name) {
     loc = lkp_interned(val, key.name);
-    if (!loc.obj) return JSON_W_SKIP;
-    meta = ant_shape_prop_at(loc.obj->shape, loc.slot);
+    meta = loc.obj ? ant_shape_prop_at(loc.obj->shape, loc.slot) : nullptr;
   }
 
-  if (!meta || (!meta->has_getter && !meta->has_setter)) {
+  if (loc.obj && (!meta || (!meta->has_getter && !meta->has_setter))) {
     *out = js_prop_load(loc);
     return JSON_W_OK;
   }

@@ -177,7 +177,7 @@ ant_value_t json_apply_replacer(
 }
 
 static inline ant_value_t json_create_root_holder(ant_t *js, ant_value_t value, json_cycle_ctx *ctx) {
-  ant_value_t holder = Ant_Object_CreateBare(js);
+  ant_value_t holder = Ant_Object_Create(js);
   if (is_err(holder)) return holder;
   if (!json_ctx_pin_value(ctx, holder)) return Ant_Value_Undefined;
   js_set(js, holder, "", value);
@@ -407,15 +407,13 @@ static bool json_set_replacer(ant_t *js, json_cycle_ctx *ctx, ant_value_t replac
   }
   
   if (!replacer_is_array) return true;
-  ant_value_t len_val = js_get(js, replacer, "length");
+  ant_offset_t count = 0;
+  checked = proxy_aware_length(js, replacer, &count);
   
-  if (is_err(len_val)) {
-    json_capture_error(ctx, len_val);
-    *error_out = js_throw(js, ctx->error);
+  if (is_err(checked)) {
+    *error_out = checked;
     return false;
   }
-  
-  if (vtype(len_val) != kTypeNumber) return true;
 
   ant_value_t list = Ant_Array_Create(js);
   if (is_err(list)) {
@@ -427,9 +425,6 @@ static bool json_set_replacer(ant_t *js, json_cycle_ctx *ctx, ant_value_t replac
     *error_out = ctx->error;
     return false;
   }
-
-  double len = Ant_Value_AsNumberUnchecked(len_val);
-  ant_offset_t count = len > 0 ? (ant_offset_t)len : 0;
 
   for (ant_offset_t i = 0; i < count; i++) {
     char idxstr[32];

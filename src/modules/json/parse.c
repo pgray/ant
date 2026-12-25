@@ -437,100 +437,252 @@ static ant_value_t yyjson_to_jsval(
   default: return Ant_Value_Undefined; }
 }
 
-static ant_value_t apply_reviver(
-  ant_t *js, ant_value_t holder, const char *key, size_t key_len,
-  ant_value_t reviver, gc_temp_root_scope_t *roots
-);
+/*
+ * Snapshot of the parsed document, taken before the reviver runs, so that each
+ * primitive the reviver has not modified can be handed its source text. Nodes
+ * mirror the value tree: children are contiguous, indexed by element for arrays
+ * and by shape slot for objects. The original values live in a parallel JS array
+ * that keeps them alive for the identity check.
+ */
+typedef struct {
+  uint32_t offset;
+  uint32_t length;
+  uint32_t children;
+  uint32_t count;
+  ant_shape_t *shape;
+} json_source_node_t;
 
-static ant_value_t apply_reviver_call(
-  ant_t *js, ant_value_t holder, const char *key, size_t key_len,
-  ant_value_t reviver, gc_temp_root_scope_t *roots
-) {
-  ant_value_t key_str = js_mkstr(js, key, key_len);
-  if (is_err(key_str)) return key_str;
-  
-  if (!json_temp_pin(roots, key_str)) return json_parse_oom(js);
-  ant_value_t current_value = js_getprop_fallback_len(js, holder, key, key_len);
-  ant_value_t call_args[2] = { key_str, current_value };
-  
-  ant_value_t result = sv_vm_call(
-    js->vm, js, reviver, holder,
-    call_args, 2, NULL, Ant_Value_Undefined
-  );
-  
-  if (!is_err(result) && !json_temp_pin(roots, result)) return json_parse_oom(js);
-  
-  return result;
+typedef struct {
+  ant_t *js;
+  gc_temp_root_scope_t *roots;
+  ant_value_t reviver;
+  ant_value_t values;
+  const char *text;
+  const char *end;
+  json_source_node_t *nodes;
+  uint32_t used;
+  bool wants_context;
+} json_reviver_t;
+
+static constexpr uint32_t JSON_NO_NODE = UINT32_MAX;
+
+static const char *json_skip_space(const json_reviver_t *rv, const char *p) {
+  while (p < rv->end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
+  return p;
 }
 
-static ant_value_t apply_reviver_to_array(
-  ant_t *js, ant_value_t value, ant_value_t reviver, gc_temp_root_scope_t *roots
-) {
-  ant_offset_t length = js_arr_len(js, value);
+static const char *json_skip_string(const char *p) {
+  for (p++; *p != '"'; p++) if (*p == '\\') p++;
+  return p + 1;
+}
 
-  for (ant_offset_t i = 0; i < length; i++) {
-    char idxstr[32];
-    size_t idx_len = uint_to_str(idxstr, sizeof(idxstr), (uint64_t)i);
-    
-    ant_value_t new_elem = apply_reviver(js, value, idxstr, idx_len, reviver, roots);
-    if (is_err(new_elem)) return new_elem;
-    
-    if (vtype(new_elem) == kTypeUndefined) {
-      js_delete_prop(js, value, idxstr, idx_len);
-      continue;
-    }
-    
-    ant_value_t key_val = js_mkstr(js, idxstr, idx_len);
-    if (is_err(key_val)) return key_val;
-    
-    if (!json_temp_pin(roots, key_val)) return json_parse_oom(js);
-    js_setprop(js, value, key_val, new_elem);
+static inline uint32_t json_node_slot(json_reviver_t *rv, const json_source_node_t *node, const char *key, size_t len) {
+  const char *interned = intern_find(rv->js, key, len);
+  int32_t slot = interned ? ant_shape_lookup_interned(node->shape, interned) : -1;
+  return slot >= 0 && (uint32_t)slot < node->count ? (uint32_t)slot : JSON_NO_NODE;
+}
+
+// The parser already accepted the text, so this scan does not validate it.
+// JSON_NO_NODE skips a value that a later duplicate key replaced.
+static const char *json_source_scan(
+  json_reviver_t *rv, uint32_t index, yyjson_val *val, ant_value_t value, const char *p
+) {
+  json_source_node_t *node = index == JSON_NO_NODE ? NULL : &rv->nodes[index];
+  if (node) {
+    ant_object_t *values = js_obj_ptr(rv->values);
+    values->u.array.data[index] = value;
+    gc_write_barrier_elem(rv->js, values, index, value);
   }
-  
-  return Ant_Value_Undefined;
+
+  p = json_skip_space(rv, p);
+  yyjson_type type = yyjson_get_type(val);
+  size_t idx, max;
+  yyjson_val *key, *item;
+
+  if (type == YYJSON_TYPE_ARR) {
+    if (node) {
+      node->children = rv->used;
+      node->count = (uint32_t)yyjson_arr_size(val);
+      rv->used += node->count;
+    }
+    p = json_skip_space(rv, p + 1);
+    yyjson_arr_foreach(val, idx, max, item) {
+      p = node
+        ? json_source_scan(rv, node->children + (uint32_t)idx, item, js_arr_get(rv->js, value, (ant_offset_t)idx), p)
+        : json_source_scan(rv, JSON_NO_NODE, item, Ant_Value_Undefined, p);
+      if (*p == ',') p++;
+    }
+    return json_skip_space(rv, p + 1);
+  }
+
+  if (type == YYJSON_TYPE_OBJ) {
+    ant_object_t *obj = node ? js_obj_ptr(js_as_obj(value)) : NULL;
+    if (node) {
+      node->children = rv->used;
+      node->count = ant_shape_count(obj->shape);
+      node->shape = obj->shape;
+      ant_shape_retain(obj->shape);
+      rv->used += node->count;
+      yyjson_obj_foreach(val, idx, max, key, item) {
+        uint32_t slot = json_node_slot(rv, node, yyjson_get_str(key), yyjson_get_len(key));
+        rv->nodes[node->children + slot].offset = (uint32_t)idx;
+      }
+    }
+    p = json_skip_space(rv, p + 1);
+    yyjson_obj_foreach(val, idx, max, key, item) {
+      p = json_skip_space(rv, json_skip_string(json_skip_space(rv, p))) + 1;
+      uint32_t slot = node ? json_node_slot(rv, node, yyjson_get_str(key), yyjson_get_len(key)) : 0;
+      bool last = node && rv->nodes[node->children + slot].offset == (uint32_t)idx;
+      p = last
+        ? json_source_scan(rv, node->children + slot, item, ant_object_prop_get_unchecked(obj, slot), p)
+        : json_source_scan(rv, JSON_NO_NODE, item, Ant_Value_Undefined, p);
+      if (*p == ',') p++;
+    }
+    return json_skip_space(rv, p + 1);
+  }
+
+  const char *start = p;
+  if (type == YYJSON_TYPE_STR) p = json_skip_string(p);
+  else while (p < rv->end && *p > ' ' && *p != ',' && *p != ']' && *p != '}') p++;
+
+  if (node) {
+    node->offset = (uint32_t)(start - rv->text);
+    node->length = (uint32_t)(p - start);
+  }
+  return json_skip_space(rv, p);
 }
 
-static ant_value_t apply_reviver_to_object(
-  ant_t *js, ant_value_t value, ant_value_t reviver, gc_temp_root_scope_t *roots
-) {
+static bool json_source_snapshot(json_reviver_t *rv, yyjson_doc *doc, ant_value_t value) {
+  size_t count = yyjson_doc_get_val_count(doc);
+  if (count >= JSON_NO_NODE) return false;
+
+  ant_value_t *data;
+  rv->values = Ant_Array_CreateUninit(rv->js, (uint32_t)count, (uint32_t)count, &data);
+  if (is_err(rv->values)) return false;
+  for (size_t i = 0; i < count; i++) data[i] = Ant_Value_Undefined;
+  if (!json_temp_pin(rv->roots, rv->values)) return false;
+
+  rv->nodes = calloc(count, sizeof(*rv->nodes));
+  if (!rv->nodes) return false;
+
+  rv->used = 1;
+  json_source_scan(rv, 0, yyjson_doc_get_root(doc), value, rv->text);
+  return true;
+}
+
+static void json_source_free(json_reviver_t *rv) {
+  for (uint32_t i = 0; i < rv->used; i++) ant_shape_release(rv->nodes[i].shape);
+  free(rv->nodes);
+}
+
+// Most revivers take (key, value) and cannot see the context argument at all.
+static bool json_reviver_wants_context(ant_value_t reviver) {
+  const sv_closure_t *closure = vtype(reviver) == kTypeFunction ? js_func_closure(reviver) : NULL;
+  const sv_func_t *func = closure ? closure->func : NULL;
+  if (!func || !func->code_len || closure->bound_argc || func->param_count > 2 || func->has_dynamic_eval) return true;
+
+  for (const uint8_t *ip = func->code, *end = ip + func->code_len; ip < end; ip += sv_op_size[*ip])
+    if (*ip == OP_REST || *ip == OP_SPECIAL_OBJ) return true;
+  return false;
+}
+
+static ant_value_t json_revive(json_reviver_t *rv, ant_value_t holder, ant_value_t key, uint32_t index);
+
+static ant_value_t json_revive_property(json_reviver_t *rv, ant_value_t holder, ant_value_t key, uint32_t index) {
+  ant_value_t value = json_revive(rv, holder, key, index);
+  if (is_err(value)) return value;
+  if (vtype(value) != kTypeUndefined) return js_create_data_property(rv->js, holder, key, value);
+
+  size_t len;
+  const char *str = js_getstr(rv->js, key, &len);
+  return js_delete_prop_ordinary(rv->js, holder, str, len);
+}
+
+static ant_value_t json_revive_elements(json_reviver_t *rv, ant_value_t value, const json_source_node_t *node) {
+  ant_offset_t length = 0;
+  ant_value_t status = proxy_aware_length(rv->js, value, &length);
+
+  for (ant_offset_t i = 0; !is_err(status) && i < length; i++) {
+    char buf[32];
+    ant_value_t key = js_mkstr(rv->js, buf, uint_to_str(buf, sizeof(buf), (uint64_t)i));
+    if (is_err(key)) return key;
+    uint32_t child = node && i < node->count ? node->children + (uint32_t)i : JSON_NO_NODE;
+    status = json_revive_property(rv, value, key, child);
+  }
+
+  return status;
+}
+
+static ant_value_t json_revive_members(json_reviver_t *rv, ant_value_t value, const json_source_node_t *node) {
+  ant_t *js = rv->js;
   ant_value_t keys = json_snapshot_keys(js, value);
   if (is_err(keys)) return keys;
-  
-  if (vtype(keys) != kTypeArray) return Ant_Value_Undefined;
-  if (!json_temp_pin(roots, keys)) return json_parse_oom(js);
 
-  ant_offset_t key_count = js_arr_len(js, keys);
-  for (ant_offset_t i = 0; i < key_count; i++) {
-    ant_value_t key_val = js_arr_get(js, keys, i);
-    size_t key_len = 0;
-    
-    char *key = js_getstr(js, key_val, &key_len);
-    if (!key) continue;
-    
-    ant_value_t new_val = apply_reviver(js, value, key, key_len, reviver, roots);
-    if (is_err(new_val)) return new_val;
-    
-    if (vtype(new_val) == kTypeUndefined) js_delete_prop(js, value, key, key_len);
-    else js_setprop(js, value, key_val, new_val);
+  ant_value_t status = Ant_Value_Undefined;
+  ant_offset_t count = js_arr_len(js, keys);
+
+  for (ant_offset_t i = 0; !is_err(status) && i < count; i++) {
+    ant_value_t key = js_arr_get(js, keys, i);
+    uint32_t child = JSON_NO_NODE;
+    if (node) {
+      size_t len;
+      const char *str = js_getstr(js, key, &len);
+      child = json_node_slot(rv, node, str, len);
+      if (child != JSON_NO_NODE) child += node->children;
+    }
+    status = json_revive_property(rv, value, key, child);
   }
-  
-  return Ant_Value_Undefined;
+
+  return status;
 }
 
-static ant_value_t apply_reviver(
-  ant_t *js, ant_value_t holder, const char *key, size_t key_len,
-  ant_value_t reviver, gc_temp_root_scope_t *roots
-) {
+static ant_value_t json_revive(json_reviver_t *rv, ant_value_t holder, ant_value_t key, uint32_t index) {
+  ant_t *js = rv->js;
   if (__builtin_expect(sv_check_c_stack_overflow(js), 0)) return Ant_Error_CreateStackOverflow(js);
-  ant_value_t val = js_getprop_fallback_len(js, holder, key, key_len);
-  if (is_err(val)) return val;
 
+  size_t key_len;
+  const char *key_str = js_getstr(js, key, &key_len);
+  ant_value_t value = js_getprop_fallback_len(js, holder, key_str, key_len);
+  if (is_err(value)) return value;
+
+  const json_source_node_t *node = NULL;
+  if (index != JSON_NO_NODE && same_value_values(js, js_arr_get(js, rv->values, index), value)) node = &rv->nodes[index];
+
+  bool primitive = !is_object_type(value) && vtype(value) != kTypeBuiltin;
   ant_value_t walked = Ant_Value_Undefined;
-  if (is_array_value(val)) walked = apply_reviver_to_array(js, val, reviver, roots);
-  else if (vtype(val) == kTypeObject) walked = apply_reviver_to_object(js, val, reviver, roots);
+  if (is_array_value(value)) walked = json_revive_elements(rv, value, node);
+  else if (!primitive) walked = json_revive_members(rv, value, node);
   if (is_err(walked)) return walked;
 
-  return apply_reviver_call(js, holder, key, key_len, reviver, roots);
+  ant_value_t context = rv->wants_context ? Ant_Object_Create(js) : Ant_Value_Undefined;
+  if (is_err(context)) return context;
+  if (node && primitive) {
+    ant_value_t source = js_mkstr(js, rv->text + node->offset, node->length);
+    if (is_err(source)) return source;
+    js_set(js, context, "source", source);
+  }
+
+  ant_value_t args[3] = { key, value, context };
+  return sv_vm_call(js->vm, js, rv->reviver, holder, args, rv->wants_context ? 3 : 2, NULL, Ant_Value_Undefined);
+}
+
+static ant_value_t json_revive_document(
+  ant_t *js, gc_temp_root_scope_t *roots, ant_value_t reviver,
+  yyjson_doc *doc, const char *text, size_t len, ant_value_t value
+) {
+  json_reviver_t rv = { .js = js, .roots = roots, .reviver = reviver, .text = text, .end = text + len };
+  ant_value_t root = Ant_Object_Create(js), root_key = js_mkstr(js, "", 0);
+  if (is_err(root)) return root;
+  if (is_err(root_key)) return root_key;
+  if (!json_temp_pin(roots, reviver) || !json_temp_pin(roots, root)) return json_parse_oom(js);
+
+  js_set(js, root, "", value);
+  rv.wants_context = json_reviver_wants_context(reviver);
+  ant_value_t result = rv.wants_context && !json_source_snapshot(&rv, doc, value)
+    ? json_parse_oom(js)
+    : json_revive(&rv, root, root_key, rv.wants_context ? 0 : JSON_NO_NODE);
+  json_source_free(&rv);
+  return result;
 }
 
 ant_value_t js_json_parse(ant_params_t) {
@@ -561,34 +713,13 @@ ant_value_t js_json_parse(ant_params_t) {
   }
   
   ant_value_t result = yyjson_to_jsval(js, yyjson_doc_get_root(doc), &temp_roots, NULL);
+  if (!is_err(result) && nargs >= 2 && is_callable(args[1])) {
+    result = json_temp_pin(&temp_roots, text)
+      ? json_revive_document(js, &temp_roots, args[1], doc, json_str, len, result)
+      : json_parse_oom(js);
+  }
+  
   yyjson_doc_free(doc);
-  if (is_err(result)) {
-    gc_temp_root_scope_end(&temp_roots);
-    return result;
-  }
-  
-  if (nargs >= 2 && is_callable(args[1])) {
-    ant_value_t reviver = args[1];
-    if (!json_temp_pin(&temp_roots, reviver)) {
-      gc_temp_root_scope_end(&temp_roots);
-      return json_parse_oom(js);
-    }
-    
-    ant_value_t root = Ant_Object_CreateBare(js);
-    if (is_err(root)) {
-      gc_temp_root_scope_end(&temp_roots);
-      return root;
-    }
-    
-    if (!json_temp_pin(&temp_roots, root)) {
-      gc_temp_root_scope_end(&temp_roots);
-      return json_parse_oom(js);
-    }
-    
-    js_set(js, root, "", result);
-    result = apply_reviver(js, root, "", 0, reviver, &temp_roots);
-  }
-  
   gc_temp_root_scope_end(&temp_roots);
   return result;
 }

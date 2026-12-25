@@ -569,6 +569,7 @@ export function targets() {
     'test_legacy_accessors.js',
     'test_map_get_template_intrinsic.cjs',
     'test_json_raw_json.cjs',
+    'test_json_source_text.cjs',
     'test_json_tojson_proxy_prototype.cjs',
     'test_message_port.mjs',
     'test_missing_property_cache.cjs',
