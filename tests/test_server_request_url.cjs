@@ -125,6 +125,9 @@ export default {
       ['GET', '/a/../b?x=1', 'example.test'],
       ['GET', '/%E2%9C%93?q=%20', 'example.test:8080'],
       ['GET', '//other.test/x', 'example.test'],
+      ['GET', '//other.test/a/../x?y', '127.0.0.1:8080'],
+      ['GET', '/\\\\other.test/x', 'example.test'],
+      ['GET', '///other.test/x', 'example.test', true],
       ['GET', '/ipv6', '[::1]:8080'],
       ['POST', '/submit', 'example.test'],
       ['GET', '/split', 'example.test', true],
@@ -134,7 +137,9 @@ export default {
       const response = await rawRequest(port, method, target, host, splitTarget);
       assert.match(response, /^HTTP\/1\.1 200 /, response);
       const payload = JSON.parse(response.split('\r\n\r\n', 2)[1]);
-      assert.equal(payload.url, new URL(target, `http://${host}/`).href);
+      // The target is a path even if it looks like "//authority/path": it never replaces the host.
+      assert.equal(payload.url, new URL(`http://${host}${target}`).href);
+      assert.equal(new URL(payload.url).host, new URL(`http://${host}`).host);
       assert.deepEqual(
         {
           method: payload.method,
@@ -172,10 +177,11 @@ export default {
         empty: '',
       });
     }
-    // A numeric final label triggers IPv4 parsing, which rejects this host.
-    // Request construction must fail before the fetch handler runs.
-    const invalidHost = await rawRequest(port, 'GET', '/', 'example.123');
-    assert.match(invalidHost, /^HTTP\/1\.1 500 /, invalidHost);
+    // Valid as header values, but the URL parser refuses them as hosts.
+    for (const host of ['example.123', 'a%2Fb', '1.2.3.4.5', '256.0.0.1']) {
+      const invalidHost = await rawRequest(port, 'GET', '/', host);
+      assert.match(invalidHost, /^HTTP\/1\.1 400 /, `${host}: ${invalidHost}`);
+    }
     assert.equal(child.exitCode, null, stderr);
     console.log('server Request URLs and shared defaults preserve semantics');
   } finally {

@@ -290,11 +290,12 @@ static void conn_dispatch(server_conn_t *cs, ant_http1_parsed_request_t *parsed,
 
   ant_http1_free_parsed_request(parsed);
 
-  if (is_err(request_obj)) {
-    js_take_thrown(js, request_obj);
+  if (is_err(request_obj) || request_obj == Ant_Value_Null) {
+    bool invalid_url = request_obj == Ant_Value_Null;
+    if (!invalid_url) js_take_thrown(js, request_obj);
     ant_http_headers_free(raw_headers);
     if (streaming) free(body);
-    server_conn_send_status(conn, 500);
+    server_conn_send_status(conn, invalid_url ? 400 : 500);
     return;
   }
 

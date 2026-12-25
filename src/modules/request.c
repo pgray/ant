@@ -210,42 +210,34 @@ static int request_parse_server_url(
   int server_port,
   url_state_t *out
 ) {
-  char *base = NULL;
-  char *absolute = NULL;
-  int rc = 0;
-
   if (absolute_target)
     return parse_url_to_state(target, NULL, out);
 
   if (target[0] == '/' && target[1] == '\0' && canonical_host)
     return request_build_canonical_server_root_url(host, out);
 
-  if (host && host[0] && target[0] == '/' && target[1] != '/') {
-    static const char prefix[] = "http://";
-    size_t host_len = strlen(host);
-    size_t target_len = strlen(target);
-    if (host_len > SIZE_MAX - (sizeof(prefix) - 1) - target_len - 1)
-      return -1;
+  char *base = request_build_server_base_url(host, server_hostname, server_port);
+  if (!base) return -1;
 
-    size_t absolute_len = (sizeof(prefix) - 1) + host_len + target_len;
-    absolute = malloc(absolute_len + 1);
-    if (!absolute) return -1;
-    memcpy(absolute, prefix, sizeof(prefix) - 1);
-    memcpy(absolute + sizeof(prefix) - 1, host, host_len);
-    memcpy(absolute + sizeof(prefix) - 1 + host_len, target, target_len + 1);
-    
-    rc = parse_url_to_state(absolute, NULL, out);
-    free(absolute);
-    
+  if (target[0] != '/') {
+    int rc = parse_url_to_state(target, base, out);
+    free(base);
     return rc;
   }
 
-  base = request_build_server_base_url(host, server_hostname, server_port);
-  if (!base) return -1;
-  
-  rc = parse_url_to_state(target, base, out);
-  free(base);
-  
+  // appended, not resolved: a target of "//other/x" is a path, not an authority
+  size_t origin_len = strlen(base) - 1;
+  size_t target_len = strlen(target);
+  char *absolute = realloc(base, origin_len + target_len + 1);
+  if (!absolute) {
+    free(base);
+    return -1;
+  }
+
+  memcpy(absolute + origin_len, target, target_len + 1);
+  int rc = parse_url_to_state(absolute, NULL, out);
+  free(absolute);
+
   return rc;
 }
 
@@ -1499,7 +1491,7 @@ ant_value_t request_create_server(ant_t *js, const request_server_init_t *init) 
   ) {
     free(init->body);
     data_free(req);
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Failed to construct 'Request': Invalid URL");
+    return Ant_Value_Null;
   }
 
   req->has_body = init->body || init->body_source;
