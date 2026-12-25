@@ -1003,6 +1003,24 @@ static ant_value_t sv_slot_generic_add_store(
   return Ant_Value_Undefined;
 }
 
+// Fast appends only fill a builder's tail and never check its length, so a
+// builder is not grown past the point where a full tail could cross the limit.
+static constexpr ant_offset_t SV_BUILDER_MAX_LEN = (ant_offset_t)ANT_STRING_MAX_LENGTH - STR_BUILDER_TAIL_CAP;
+
+static __attribute__((noinline, cold)) ant_value_t sv_slot_long_concat_store(
+  ant_t *js, ant_value_t *slot, ant_value_t lhs, ant_value_t rhs
+) {
+  GC_ROOT_SCOPE(mark, js);
+  GC_ROOT_PIN(js, lhs);
+  GC_ROOT_PIN(js, rhs);
+  lhs = sv_string_builder_read_value(js, lhs);
+  if (is_err(lhs)) return lhs;
+  ant_value_t result = do_string_op(js, TOK_PLUS, lhs, rhs);
+  if (is_err(result)) return result;
+  *slot = result;
+  return Ant_Value_Undefined;
+}
+
 static bool sv_try_short_string_append(
   ant_t *js, ant_value_t lhs, ant_value_t rhs, ant_value_t *result
 ) {
@@ -1049,10 +1067,21 @@ ant_value_t sv_string_builder_append_at(
     }
 
     ant_value_t rhs_str = rhs;
-    if (!sv_string_builder_flat_ptr(rhs)) {
+    ant_flat_string_t *flat = sv_string_builder_flat_ptr(rhs);
+    if (!flat) {
       rhs_str = coerce_to_str_concat(js, rhs);
       if (is_err(rhs_str)) return rhs_str;
-      
+    }
+
+    ant_offset_t rhs_len = flat ? flat->len : str_len_fast(js, rhs_str);
+    if (__builtin_expect(builder->len + rhs_len > SV_BUILDER_MAX_LEN, 0)) {
+      ant_value_t long_err = sv_slot_long_concat_store(js, slot, lhs, rhs_str);
+      if (is_err(long_err)) return long_err;
+      sv_record_slot_feedback(frame, func, slot_idx, *slot);
+      return Ant_Value_Undefined;
+    }
+
+    if (!flat) {
       rhs_str = sv_builder_normalize_chunk(js, rhs_str);
       if (is_err(rhs_str)) return rhs_str;
     }
@@ -1097,6 +1126,13 @@ ant_value_t sv_string_builder_append_at(
   
   ant_value_t rhs_str = coerce_to_str_concat(js, ru);
   if (is_err(rhs_str)) return rhs_str;
+  
+  if (__builtin_expect(str_len_fast(js, lhs_str) + str_len_fast(js, rhs_str) > SV_BUILDER_MAX_LEN, 0)) {
+    ant_value_t long_err = sv_slot_long_concat_store(js, slot, lhs_str, rhs_str);
+    if (is_err(long_err)) return long_err;
+    sv_record_slot_feedback(frame, func, slot_idx, *slot);
+    return Ant_Value_Undefined;
+  }
   
   lhs_str = sv_builder_normalize_chunk(js, lhs_str);
   if (is_err(lhs_str)) return lhs_str;
@@ -1168,6 +1204,14 @@ ant_value_t sv_string_builder_append_snapshot_at(
   if (is_err(lhs_str)) return lhs_str;
   ant_value_t rhs_str = coerce_to_str_concat(js, ru);
   if (is_err(rhs_str)) return rhs_str;
+
+  if (__builtin_expect(str_len_fast(js, lhs_str) + str_len_fast(js, rhs_str) > SV_BUILDER_MAX_LEN, 0)) {
+    ant_value_t long_err = sv_slot_long_concat_store(js, slot, lhs_str, rhs_str);
+    if (is_err(long_err)) return long_err;
+    sv_record_slot_feedback(frame, func, slot_idx, *slot);
+    return Ant_Value_Undefined;
+  }
+
   lhs_str = sv_builder_normalize_chunk(js, lhs_str);
   if (is_err(lhs_str)) return lhs_str;
   rhs_str = sv_builder_normalize_chunk(js, rhs_str);

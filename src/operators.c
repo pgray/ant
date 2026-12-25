@@ -99,6 +99,9 @@ ant_value_t do_string_op(ant_t *js, uint8_t op, ant_value_t l, ant_value_t r) {
       return flat;
     }
     
+    if (__builtin_expect(total_len > (ant_offset_t)ANT_STRING_MAX_LENGTH, 0) && str_concat_too_long(js, l, r))
+      return js_mkerr_string_length(js);
+
     uint16_t left_depth = str_is_heap_rope(l) ? rope_depth(l) : 0;
     uint16_t right_depth = str_is_heap_rope(r) ? rope_depth(r) : 0;
     unsigned int new_depth = (unsigned int)(left_depth > right_depth ? left_depth : right_depth) + 1u;

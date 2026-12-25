@@ -443,6 +443,11 @@ ant_offset_t vstr(ant_t *js, ant_value_t value, ant_offset_t *len);
 ant_offset_t vstrlen(ant_t *js, ant_value_t value);
 ant_offset_t str_len_fast(ant_t *js, ant_value_t str);
 ant_offset_t str_utf16_len(ant_t *js, ant_value_t str);
+
+// The length limit counts UTF-16 units and the cheap lengths count bytes, so a
+// byte length over ANT_STRING_MAX_LENGTH only means the units have to be counted.
+bool str_concat_too_long(ant_t *js, ant_value_t left, ant_value_t right);
+ant_value_t js_mkerr_string_length(ant_t *js);
 ant_offset_t assert_flat_string_len(ant_value_t value, const char **out_ptr);
 
 ant_value_t rope_flatten(ant_t *js, ant_value_t rope);

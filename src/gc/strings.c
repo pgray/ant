@@ -916,6 +916,14 @@ ant_offset_t str_utf16_len(ant_t *js, ant_value_t str) {
   return flat_utf16_len(ant_str_flat_ptr(str));
 }
 
+__attribute__((noinline, cold)) bool str_concat_too_long(ant_t *js, ant_value_t left, ant_value_t right) {
+  return str_utf16_len(js, left) + str_utf16_len(js, right) > (ant_offset_t)ANT_STRING_MAX_LENGTH;
+}
+
+__attribute__((noinline, cold)) ant_value_t js_mkerr_string_length(ant_t *js) {
+  return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid string length");
+}
+
 char *js_getstr(ant_t *js, ant_value_t value, size_t *len) {
   if (vtype(value) != kTypeString) return NULL;
   ant_offset_t n, off = vstr(js, value, &n);

@@ -29,7 +29,10 @@ typedef struct {
   char *buffer;
   size_t capacity;
   size_t size;
+  size_t counted;
+  size_t counted_units;
   bool is_dynamic;
+  bool too_long;
 } string_builder_t;
 
 static inline char *fixed_buf_write_ptr(char *buf, size_t len, size_t n, size_t *avail) {
@@ -67,6 +70,7 @@ bool js_inspect_header_for(js_inspect_builder_t *builder, ant_value_t obj, const
 
 ant_value_t js_inspect_builder_result(js_inspect_builder_t *builder);
 ant_value_t string_builder_finalize(ant_t *js, string_builder_t *sb);
+ant_value_t string_builder_fail(ant_t *js, string_builder_t *sb);
 
 bool js_inspect_plain_header(js_inspect_builder_t *builder, ant_value_t obj);
 bool string_builder_append(string_builder_t *sb, const char *data, size_t len);

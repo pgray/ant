@@ -245,7 +245,7 @@ static ant_value_t js_typedarray_toLocaleString(ant_params_t) {
       }
     }
 
-    if (!ok) failure = Ant_Error_CreateOutOfMemory(js);
+    if (!ok) return string_builder_fail(js, &sb);
     
     if (is_err(failure)) {
       string_builder_dispose(&sb);

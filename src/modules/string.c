@@ -293,8 +293,7 @@ static ant_value_t js_mkstr_utf16_range(
   return string_builder_finalize(js, &sb);
 
 oom:
-  string_builder_dispose(&sb);
-  return js_mkerr(js, "oom");
+  return string_builder_fail(js, &sb);
 }
 
 static inline bool utf16_range_equals_bytes(
@@ -983,8 +982,9 @@ static ant_value_t builtin_string_template(ant_params_t) {
       ant_value_t err = Ant_Value_Undefined;
       ant_value_t value = js_prop_load(prop_off);
       if (!string_template_append_value(js, &sb, value, &err)) {
+        if (!is_err(err)) return string_builder_fail(js, &sb);
         string_builder_dispose(&sb);
-        return is_err(err) ? err : js_mkerr(js, "oom");
+        return err;
       }
     }
     
@@ -1000,8 +1000,7 @@ static ant_value_t builtin_string_template(ant_params_t) {
   return string_builder_finalize(js, &sb);
 
 oom:
-  string_builder_dispose(&sb);
-  return js_mkerr(js, "oom");
+  return string_builder_fail(js, &sb);
 }
 
 static size_t html_attr_escaped_len(const char *s, ant_offset_t len) {
@@ -1359,7 +1358,7 @@ static ant_value_t builtin_string_repeat(ant_params_t) {
   
   if (count_d == 0 || str_len == 0) return js_mkstr(js, "", 0);
   if (count_d * (double)str_utf16_len(js, str) > ANT_STRING_MAX_LENGTH)
-    return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid string length");
+    return js_mkerr_string_length(js);
   ant_offset_t count = (ant_offset_t)count_d;
   
   ant_value_t result = js_mkstr(js, NULL, str_len * count);
@@ -1404,9 +1403,7 @@ static ant_value_t string_pad_impl(ant_native_params_t, ant_value_t call_this, b
 
   size_t pad_units = (size_t)str_utf16_len(js, pad_val);
   if (pad_units == 0) return result;
-  if (max_length > ANT_STRING_MAX_LENGTH) {
-    return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid string length");
-  }
+  if (max_length > ANT_STRING_MAX_LENGTH) return js_mkerr_string_length(js);
 
   ant_offset_t pad_len, pad_off = vstr(js, pad_val, &pad_len);
   const char *pad_str = (const char *)(uintptr_t)pad_off;
@@ -1666,6 +1663,15 @@ static ant_value_t builtin_string_concat(ant_params_t) {
       return err;
     }
     total_len += (size_t)arg_len;
+  }
+
+  if (__builtin_expect(total_len > (size_t)ANT_STRING_MAX_LENGTH, 0)) {
+    size_t units = (size_t)str_utf16_len(js, str);
+    for (int i = 0; i < nargs; i++) units += (size_t)str_utf16_len(js, str_args[i]);
+    if (units > (size_t)ANT_STRING_MAX_LENGTH) {
+      if (args_need_free) free(str_args);
+      return js_mkerr_string_length(js);
+    }
   }
 
   ant_value_t ret = js_mkstr(js, NULL, total_len);

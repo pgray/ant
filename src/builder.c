@@ -4,6 +4,7 @@
 #include "silver/engine.h"
 #include "errors.h"
 #include "gc/roots.h"
+#include "utf8.h"
 #include "modules/collections.h"
 
 #include <math.h>
@@ -860,18 +861,19 @@ bool js_inspect_error(js_inspect_builder_t *builder, ant_value_t obj) {
 }
 
 void string_builder_init(string_builder_t *sb, char *static_buf, size_t static_cap) {
-  sb->buffer = static_buf;
-  sb->capacity = static_cap;
-  sb->size = 0;
-  sb->is_dynamic = false;
+  *sb = (string_builder_t){ .buffer = static_buf, .capacity = static_cap };
 }
 
 void string_builder_dispose(string_builder_t *sb) {
   if (sb->is_dynamic && sb->buffer) free(sb->buffer);
-  sb->buffer = NULL;
-  sb->capacity = 0;
-  sb->size = 0;
-  sb->is_dynamic = false;
+  *sb = (string_builder_t){ 0 };
+}
+
+static __attribute__((noinline, cold)) bool string_builder_too_long(string_builder_t *sb, const char *data, size_t len) {
+  sb->counted_units += utf16_strlen(sb->buffer + sb->counted, sb->size - sb->counted);
+  sb->counted = sb->size;
+  sb->too_long = sb->counted_units + utf16_strlen(data, len) > (size_t)ANT_STRING_MAX_LENGTH;
+  return sb->too_long;
 }
 
 bool string_builder_append(string_builder_t *sb, const char *data, size_t len) {
@@ -879,6 +881,7 @@ bool string_builder_append(string_builder_t *sb, const char *data, size_t len) {
   size_t needed = sb->size + len;
 
   if (needed > sb->capacity) {
+    if (needed > (size_t)ANT_STRING_MAX_LENGTH && string_builder_too_long(sb, data, len)) return false;
     size_t new_capacity = sb->capacity 
       ? sb->capacity : 256;
     
@@ -908,9 +911,17 @@ bool string_builder_append(string_builder_t *sb, const char *data, size_t len) {
 }
 
 ant_value_t string_builder_finalize(ant_t *js, string_builder_t *sb) {
+  if (__builtin_expect(sb->size > (size_t)ANT_STRING_MAX_LENGTH, 0) && string_builder_too_long(sb, "", 0))
+    return string_builder_fail(js, sb);
   ant_value_t result = js_mkstr(js, sb->buffer, sb->size);
   string_builder_dispose(sb);
   return result;
+}
+
+ant_value_t string_builder_fail(ant_t *js, string_builder_t *sb) {
+  bool too_long = sb->too_long;
+  string_builder_dispose(sb);
+  return too_long ? js_mkerr_string_length(js) : js_mkerr(js, "oom");
 }
 
 bool string_builder_append_value(
@@ -930,7 +941,7 @@ bool string_builder_append_value(
     (size_t)slen)
   ) return true;
 
-  if (err) *err = js_mkerr(js, "oom");
+  if (err) *err = string_builder_fail(js, sb);
   return false;
 }
 

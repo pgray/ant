@@ -734,7 +734,19 @@ static ant_value_t builtin_array_slice(ant_params_t) {
 
 static __attribute__((noinline, cold)) ant_value_t array_join_too_long(ant_t *js, ant_offset_t len) {
   if (len > UINT32_MAX) return js_mkerr_typed(js, JS_ERR_TYPE, "Invalid array length");
-  return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid string length");
+  return js_mkerr_string_length(js);
+}
+
+static __attribute__((noinline, cold)) bool array_join_units_exceeded(
+  ant_t *js, const ant_object_t *arr, ant_offset_t len, const char *sep, size_t sep_len
+) {
+  size_t units = (size_t)(len - 1) * utf16_strlen(sep, sep_len);
+  for (ant_offset_t i = 0; i < len; i++) {
+    ant_value_t elem = arr->u.array.data[i];
+    if (vtype(elem) == kTypeString) units += (size_t)str_utf16_len(js, elem);
+    else if (vtype(elem) == kTypeBool) units += vdata(elem) ? 4 : 5;
+  }
+  return units > (size_t)ANT_STRING_MAX_LENGTH;
 }
 
 static ant_value_t array_join_body(ant_params_t) {
@@ -807,6 +819,11 @@ static ant_value_t array_join_body(ant_params_t) {
   }
 
   if (fast_primitives) {
+    if (
+      __builtin_expect(fast_total > (size_t)ANT_STRING_MAX_LENGTH, 0) &&
+      array_join_units_exceeded(js, fast_arr, len, sep, (size_t)sep_len)
+    ) return js_mkerr_string_length(js);
+
     ant_value_t result = js_mkstr(js, NULL, fast_total);
     GC_ROOT_PIN(js, result);
     if (is_err(result)) return result;
@@ -867,11 +884,7 @@ static ant_value_t array_join_body(ant_params_t) {
   GC_ROOT_PIN(js, elem_str);
 
   for (ant_offset_t i = 0; i < len; i++) {
-    if (i > 0 && !string_builder_append(&sb, sep, (size_t)sep_len)) {
-      string_builder_dispose(&sb);
-      ant_value_t err = js_mkerr(js, "oom");
-      return err;
-    }
+    if (i > 0 && !string_builder_append(&sb, sep, (size_t)sep_len)) return string_builder_fail(js, &sb);
 
     if (!array_method_dense_element(arr, i, &elem)) elem = array_method_get_index(js, arr, i);
     elem_str = Ant_Value_Undefined;
@@ -918,11 +931,7 @@ static ant_value_t array_join_body(ant_params_t) {
       }
     }
 
-    if (!string_builder_append(&sb, elem_ptr, elem_len)) {
-      string_builder_dispose(&sb);
-      ant_value_t err = js_mkerr(js, "oom");
-      return err;
-    }
+    if (!string_builder_append(&sb, elem_ptr, elem_len)) return string_builder_fail(js, &sb);
   }
   
   ant_value_t ret = string_builder_finalize(js, &sb);
@@ -2838,6 +2847,10 @@ static bool array_try_builtin_string_locale(
   }
 
   if (!array_locale_uses_default_string_methods(js)) return false;
+  if (__builtin_expect(total > (size_t)ANT_STRING_MAX_LENGTH, 0) && array_join_units_exceeded(js, array, len, ",", 1)) {
+    *out = js_mkerr_string_length(js);
+    return true;
+  }
   ant_value_t result = js_mkstr(js, NULL, total);
   
   *out = result;
@@ -2934,11 +2947,7 @@ static ant_value_t array_to_locale_string_body(ant_params_t) {
     for (ant_offset_t i = 0; i < len; i++) {
       if (i > 0) {
         if (sb.size < sb.capacity) sb.buffer[sb.size++] = ',';
-        else if (!string_builder_append(&sb, ",", 1)) {
-          string_builder_dispose(&sb);
-          ant_value_t err = js_mkerr(js, "oom");
-          return err;
-        }
+        else if (!string_builder_append(&sb, ",", 1)) return string_builder_fail(js, &sb);
       }
 
       char localized_buf[ANT_NUMBER_LOCALE_CHARS];
@@ -2957,11 +2966,7 @@ static ant_value_t array_to_locale_string_body(ant_params_t) {
       }
 
       if (write_direct) sb.size += localized_len;
-      else if (!string_builder_append(&sb, localized_buf, localized_len)) {
-        string_builder_dispose(&sb);
-        ant_value_t err = js_mkerr(js, "oom");
-        return err;
-      }
+      else if (!string_builder_append(&sb, localized_buf, localized_len)) return string_builder_fail(js, &sb);
     }
 
     ant_value_t ret = string_builder_finalize(js, &sb);
@@ -2970,11 +2975,7 @@ static ant_value_t array_to_locale_string_body(ant_params_t) {
   }
   
   for (ant_offset_t i = 0; i < len; i++) {
-    if (i > 0 && !string_builder_append(&sb, ",", 1)) {
-      string_builder_dispose(&sb);
-      ant_value_t err = js_mkerr(js, "oom");
-      return err;
-    }
+    if (i > 0 && !string_builder_append(&sb, ",", 1)) return string_builder_fail(js, &sb);
 
     GC_ROOT_SAVE(elem_mark, js);
     ant_value_t elem = input_is_array ? arr_get(js, arr, i) : array_method_get_index(js, arr, i);
@@ -3017,8 +3018,7 @@ static ant_value_t array_to_locale_string_body(ant_params_t) {
       );
       if (localized_len == 0 ||
           !string_builder_append(&sb, localized_buf, localized_len)) {
-        string_builder_dispose(&sb);
-        ant_value_t err = js_mkerr(js, "oom");
+        ant_value_t err = string_builder_fail(js, &sb);
         GC_ROOT_RESTORE(js, elem_mark);
         return err;
       }
@@ -3048,8 +3048,7 @@ static ant_value_t array_to_locale_string_body(ant_params_t) {
     if (!string_builder_append(
       &sb, (const char *)(uintptr_t)elem_off, (size_t)elem_len
     )) {
-      string_builder_dispose(&sb);
-      ant_value_t err = js_mkerr(js, "oom");
+      ant_value_t err = string_builder_fail(js, &sb);
       GC_ROOT_RESTORE(js, elem_mark);
       return err;
     }
