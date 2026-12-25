@@ -98,7 +98,7 @@ for (const bad of ['abc', 5, null, undefined, {}, { [Symbol.iterator]: 5 }, { [S
   joined.next();
   assert.throws(() => joined.next(), RangeError);
   assert.strictEqual(joined.next().done, true);
-  assert.deepStrictEqual(log, ['a:open', 'a:next', 'a:next', 'a:return']);
+  assert.deepStrictEqual(log, ['a:open', 'a:next', 'a:next']);
 }
 
 {

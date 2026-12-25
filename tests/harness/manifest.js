@@ -470,6 +470,8 @@ export function targets() {
     'test_nullish_receiver_errors.cjs',
     'test_get_own_property_descriptors_proxy.cjs',
     'test_iterator_close_errors.cjs',
+    'test_iterator_helpers_new.cjs',
+    'test_iterator_helpers_spec.cjs',
     'test_iterator_helper_callback_close.cjs',
     'test_iterator_dispose.cjs',
     'test_import_source_phase.mjs',
