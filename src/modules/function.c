@@ -438,8 +438,24 @@ static inline bool bound_argv_copy(
   return true;
 }
 
-ant_value_t js_define_function_length(ant_t *js, ant_value_t fn, int length) {
-  return mkprop_interned_exact(js, js_as_obj(fn), js->intern.length, Ant_Value_FromNumber((double)length), ANT_PROP_ATTR_CONFIGURABLE);
+ant_value_t js_define_function_length(ant_t *js, ant_value_t fn, double length) {
+  return mkprop_interned_exact(js, js_as_obj(fn), js->intern.length, Ant_Value_FromNumber(length), ANT_PROP_ATTR_CONFIGURABLE);
+}
+
+static ant_value_t bound_target_length(ant_t *js, ant_value_t target) {
+  if (vtype(target) == kTypeBuiltin) target = js_cfunc_lookup_promoted(js, target);
+  if (vtype(target) == kTypeBuiltin) return js_cfunc_length_value(target);
+  
+  ant_value_t obj = js_func_obj(target);
+  ant_value_t length = lkp_interned_val(js, obj, js->intern.length);
+  if (vtype(length) == kTypeNumber || !lkp_interned(obj, js->intern.length).obj) return length;
+  return js_getprop_fallback(js, target, "length");
+}
+
+static double bound_function_length(ant_value_t target_length, int bound_argc) {
+  if (vtype(target_length) != kTypeNumber) return 0;
+  double length = trunc(Ant_Value_AsNumberUnchecked(target_length)) - bound_argc;
+  return length > 0 ? length : 0;
 }
 
 static ant_value_t builtin_function_bind(ant_params_t) {
@@ -457,34 +473,24 @@ static ant_value_t builtin_function_bind(ant_params_t) {
   int bound_argc = (nargs > 1) ? nargs - 1 : 0;
   ant_value_t *bound_args = (bound_argc > 0) ? &args[1] : NULL;
   
-  int orig_length = 0;
-  
+  ant_value_t target_length = Ant_Value_Undefined;
   ant_value_t proxy_proto = Ant_Value_Undefined;
   if (func_is_proxy) {
     proxy_proto = proxy_get_prototype_of(js, call_this);
     if (is_err(proxy_proto)) return proxy_proto;
     ant_value_t has_length = proxy_has_own(js, call_this, js->length_str);
     if (is_err(has_length)) return has_length;
-    ant_value_t len_val = proxy_get(js, call_this, "length", 6);
-    if (is_err(len_val)) return len_val;
-    if (vtype(len_val) == kTypeNumber) orig_length = (int) Ant_Value_AsNumberUnchecked(len_val);
-  } else {
-    ant_value_t target = func_type == kTypeBuiltin ? js_cfunc_lookup_promoted(js, call_this) : call_this;
-    ant_value_t len_val = vtype(target) == kTypeBuiltin
-      ? js_cfunc_length_value(target)
-      : lkp_interned_val(js, js_func_obj(target), js->intern.length);
-    if (vtype(len_val) == kTypeNumber) orig_length = (int) Ant_Value_AsNumberUnchecked(len_val);
-  }
+    if (js_truthy(js, has_length)) target_length = proxy_get(js, call_this, "length", 6);
+  } else target_length = bound_target_length(js, call_this);
   
-  int bound_length = orig_length - bound_argc;
-  if (bound_length < 0) bound_length = 0;
+  if (is_err(target_length)) return target_length;
+  double bound_length = bound_function_length(target_length, bound_argc);
 
   const char *target_name = "";
   size_t target_name_len = 0;
   ant_value_t target_name_val = Ant_Value_Undefined;
   if (func_is_proxy) {
     target_name_val = proxy_get(js, call_this, "name", 4);
-    if (is_err(target_name_val)) return target_name_val;
   } else if (func_type == kTypeBuiltin) {
     const ant_cfunc_meta_t *meta = js_as_cfunc_meta(call_this);
     if (meta && meta->name) {
@@ -494,6 +500,7 @@ static ant_value_t builtin_function_bind(ant_params_t) {
   } else {
     target_name_val = js_getprop_fallback(js, call_this, "name");
   }
+  if (is_err(target_name_val)) return target_name_val;
   if (vtype(target_name_val) == kTypeString) {
     ant_offset_t nlen = 0;
     ant_offset_t noff = vstr(js, target_name_val, &nlen);
@@ -717,25 +724,23 @@ static bool function_is_legacy_sloppy(ant_value_t value) {
   return !func->is_strict && !func->is_arrow && !func->is_async && !func->is_generator && !func->is_method && !func->is_class_ctor;
 }
 
-static ant_value_t function_restricted_error(ant_t *js) {
+// %ThrowTypeError%. Legacy sloppy functions inherit Function.prototype.caller and
+// .arguments without own properties, so for them reads give null, as elsewhere.
+static ant_value_t builtin_throw_type_error(ant_params_t) {
+  if (function_is_legacy_sloppy(call_this)) return nargs > 0 ? Ant_Value_Undefined : Ant_Value_Null;
   return js_mkerr_typed(js, JS_ERR_TYPE,
     "'caller', 'callee', and 'arguments' properties may not be accessed "
     "on strict mode functions or the arguments objects for calls to them"
   );
 }
 
-static ant_value_t builtin_function_restricted_get(ant_params_t) {
-  return function_is_legacy_sloppy(call_this) ? Ant_Value_Null : function_restricted_error(js);
-}
-
-static ant_value_t builtin_function_restricted_set(ant_params_t) {
-  return function_is_legacy_sloppy(call_this) ? Ant_Value_Undefined : function_restricted_error(js);
-}
-
-static void function_define_restricted(ant_t *js, ant_value_t function_proto_obj, const char *key, size_t len) {
-  ant_value_t getter = Ant_Function_Create(builtin_function_restricted_get);
-  ant_value_t setter = Ant_Function_CreateWithArity(builtin_function_restricted_set, 1);
-  js_set_accessor_desc(js, function_proto_obj, key, len, getter, setter, JS_DESC_C);
+ant_value_t js_throw_type_error_function(ant_t *js) {
+  if (vtype(js->builtins.throw_type_error) == kTypeFunction) return js->builtins.throw_type_error;
+  ant_value_t thrower = Ant_Function_CreateWithData(js, builtin_throw_type_error, "", 0, Ant_Value_Undefined);
+  if (is_err(thrower)) return thrower;
+  js->builtins.throw_type_error = thrower;
+  ant_value_t frozen = builtin_object_freeze(js, &thrower, 1, Ant_Value_Undefined, Ant_Value_Undefined, Ant_Value_Undefined);
+  return is_err(frozen) ? frozen : thrower;
 }
 
 void js_function_init_prototype(ant_t *js, ant_value_t function_proto_obj) {
@@ -745,18 +750,20 @@ void js_function_init_prototype(ant_t *js, ant_value_t function_proto_obj) {
   defmethod(js, function_proto_obj, "apply", 5, Ant_Function_CreateWithArity(builtin_function_apply, 2));
   defmethod(js, function_proto_obj, "bind", 4, Ant_Function_CreateWithArity(builtin_function_bind, 1));
   defmethod(js, function_proto_obj, "toString", 8, Ant_Function_Create(builtin_function_toString));
-  
-  function_define_restricted(js, function_proto_obj, "arguments", 9);
-  function_define_restricted(js, function_proto_obj, "caller", 6);
 }
 
 void js_function_init_constructor(ant_t *js, ant_value_t func_ctor_obj, ant_value_t function_proto) {
   js_set_slot(func_ctor_obj, SLOT_CFUNC, Ant_Function_CreateWithArity(builtin_Function, 1));
-  js_setprop_readonly_nonconfigurable(js, func_ctor_obj, "prototype", 9, function_proto);
+  js_define_function_length(js, func_ctor_obj, 1);
   js_set_function_name(js, func_ctor_obj, "Function", sizeof("Function") - 1);
+  js_setprop_readonly_nonconfigurable(js, func_ctor_obj, "prototype", 9, function_proto);
 }
 
 void js_function_init_kinds(ant_t *js, ant_value_t function_proto, ant_value_t func_ctor_func) {
+  ant_value_t thrower = js_throw_type_error_function(js);
+  js_set_accessor_desc(js, js_as_obj(function_proto), "arguments", 9, thrower, thrower, JS_DESC_C);
+  js_set_accessor_desc(js, js_as_obj(function_proto), "caller", 6, thrower, thrower, JS_DESC_C);
+  
   js->sym.generator_proto = Ant_Object_CreateBare(js);
   js->sym.async_generator_proto = Ant_Object_CreateBare(js);
   

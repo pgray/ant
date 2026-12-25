@@ -309,7 +309,7 @@ ant_value_t js_cfunc_expose_named(ant_t *js, ant_value_t cfunc, const char *name
 typedef enum { JS_CFUNC_VALUE, JS_CFUNC_GETTER, JS_CFUNC_SETTER } js_cfunc_role_t;
 ant_value_t js_cfunc_expose_property(ant_t *js, ant_value_t fn, js_cfunc_role_t role, const char *key, size_t key_len, bool symbol);
 ant_value_t js_set_function_name(ant_t *js, ant_value_t fn, const char *name, size_t name_len);
-ant_value_t js_define_function_length(ant_t *js, ant_value_t fn, int length);
+ant_value_t js_define_function_length(ant_t *js, ant_value_t fn, double length);
 
 typedef enum {
   JS_FUNC_SOURCE_COPY,

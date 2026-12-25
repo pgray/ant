@@ -449,6 +449,7 @@ export function targets() {
     'test_inspect_array_holes.cjs',
     'test_instanceof_primitives.cjs',
     'test_function_callable_proxy.cjs',
+    'test_function_intrinsics.cjs',
     'test_instanceof_proxy_chain.cjs',
     'test_intern_per_isolate.mjs',
     'test_function_name_inference.cjs',

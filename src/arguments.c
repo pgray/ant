@@ -6,6 +6,7 @@
 #include "cfunc.h"
 #include "silver/engine.h"
 #include "gc/object_arenas.h"
+#include "modules/function.h"
 
 static constexpr uint32_t ANT_ARGUMENTS_NATIVE_TAG = Ant_NativeTag("ARGS");
 
@@ -178,22 +179,6 @@ static void js_arguments_finalizer(ant_t *js, ant_object_t *obj) {
   js_clear_native(value, ANT_ARGUMENTS_NATIVE_TAG);
 }
 
-static ant_value_t builtin_arguments_callee_thrower(ant_params_t) {
-  return js_mkerr_typed(js, JS_ERR_TYPE,
-    "'caller', 'callee', and 'arguments' properties may not be accessed "
-    "on strict mode functions or the arguments objects for calls to them"
-  );
-}
-
-static ant_value_t arguments_throw_type_error(ant_t *js) {
-  if (vtype(js->builtins.throw_type_error) == kTypeFunction) return js->builtins.throw_type_error;
-  ant_value_t thrower = Ant_Function_CreateWithData(js, builtin_arguments_callee_thrower, "", 0, Ant_Value_Undefined);
-  if (is_err(thrower)) return thrower;
-  js->builtins.throw_type_error = thrower;
-  ant_value_t frozen = builtin_object_freeze(js, &thrower, 1, Ant_Value_Undefined, Ant_Value_Undefined, Ant_Value_Undefined);
-  return is_err(frozen) ? frozen : thrower;
-}
-
 static ant_value_t arguments_template(ant_t *js, bool is_strict, bool has_iterator) {
   ant_value_t *cached = is_strict
     ? (has_iterator ? &js->builtins.arguments_iter_template : &js->builtins.arguments_template)
@@ -212,7 +197,7 @@ static ant_value_t arguments_template(ant_t *js, bool is_strict, bool has_iterat
   js_set_descriptor(js, seed, "length", 6, JS_DESC_W | JS_DESC_C);
   
   if (is_strict) {
-    ant_value_t thrower = arguments_throw_type_error(js);
+    ant_value_t thrower = js_throw_type_error_function(js);
     if (is_err(thrower)) return thrower;
     js_set_accessor_desc(js, seed, "callee", 6, thrower, thrower, 0);
   } else {

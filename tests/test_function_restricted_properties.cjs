@@ -9,9 +9,9 @@ for (const key of ['arguments', 'caller']) {
   assert.strictEqual(typeof d.set, 'function', key);
   assert.strictEqual(d.enumerable, false, key);
   assert.strictEqual(d.configurable, true, key);
-  assert.notStrictEqual(d.get, d.set, key);
+  assert.strictEqual(d.get, d.set, key);
 }
-assert.notStrictEqual(descriptor('arguments').get, descriptor('caller').get);
+assert.strictEqual(descriptor('arguments').get, descriptor('caller').get);
 assert.throws(() => Function.prototype.arguments, TypeError);
 assert.throws(() => Function.prototype.caller, TypeError);
 
