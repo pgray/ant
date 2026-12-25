@@ -193,6 +193,10 @@ static fs_io_window_t fs_io_window(const fs_io_args_t *io, size_t buf_len, size_
   return FS_IO_OK;
 }
 
+static uv_buf_t fs_write_buf(const void *data, size_t len) {
+  return uv_buf_init((char *)data, (unsigned int)(len < INT_MAX ? len : INT_MAX));
+}
+
 static ant_value_t fs_get_write_data_arg(
   ant_t *js,
   ant_value_t value,
@@ -872,7 +876,7 @@ static ant_value_t fs_writestream__write(ant_params_t) {
 
   while (offset < len) {
     uv_fs_t req;
-    uv_buf_t buf = uv_buf_init((char *)(bytes + offset), (unsigned int)(len - offset));
+    uv_buf_t buf = fs_write_buf(bytes + offset, len - offset);
     int result = uv_fs_write(js->loop, &req, fd, &buf, 1, pos, NULL);
     uv_fs_req_cleanup(&req);
 
@@ -2204,6 +2208,30 @@ static ant_value_t builtin_fs_filehandle_read(ant_params_t) {
   return fs_resolved_promise(js, out);
 }
 
+static int fs_close_sync(uv_file fd) {
+  uv_fs_t req;
+  int rc = uv_fs_close(NULL, &req, fd, NULL);
+  uv_fs_req_cleanup(&req);
+  return rc;
+}
+
+static int fs_write_all_fd(uv_file fd, const char *data, size_t len) {
+  uv_fs_t req;
+  size_t written = 0;
+
+  while (written < len) {
+    uv_buf_t buf = fs_write_buf(data + written, len - written);
+    int rc = uv_fs_write(NULL, &req, fd, &buf, 1, -1, NULL);
+    uv_fs_req_cleanup(&req);
+
+    if (rc < 0) return rc;
+    if (rc == 0) return UV_EIO;
+    written += (size_t)rc;
+  }
+
+  return 0;
+}
+
 static ant_value_t builtin_fs_filehandle_write(ant_params_t) {
   ant_value_t handle_obj = fs_filehandle_require_this(js, call_this);
   if (is_err(handle_obj)) return fs_rejected_promise(js, handle_obj);
@@ -2241,7 +2269,7 @@ static ant_value_t builtin_fs_filehandle_write(ant_params_t) {
     write_len = length;
   }
 
-  uv_buf_t buf = uv_buf_init((char *)write_data, (unsigned int)write_len); uv_fs_t req;
+  uv_buf_t buf = fs_write_buf(write_data, write_len); uv_fs_t req;
   int result = uv_fs_write(js->loop, &req, (uv_file)(int)Ant_Value_AsNumberUnchecked(fd_val), &buf, 1, position, NULL);
   
   uv_fs_req_cleanup(&req);
@@ -2274,16 +2302,8 @@ static ant_value_t builtin_fs_filehandle_writeFile(ant_params_t) {
     data = (const char *)bytes;
   }
 
-  size_t written = 0;
-  while (written < len) {
-    uv_buf_t buf = uv_buf_init((char *)(data + written), (unsigned int)(len - written));
-    uv_fs_t req;
-    int result = uv_fs_write(js->loop, &req, (uv_file)(int)Ant_Value_AsNumberUnchecked(fd_val), &buf, 1, -1, NULL);
-    uv_fs_req_cleanup(&req);
-    if (result < 0) return fs_rejected_promise(js, fs_mk_uv_error(js, result, "write", NULL, NULL));
-    if (result == 0) return fs_rejected_promise(js, js_mkerr(js, "short write"));
-    written += (size_t)result;
-  }
+  int result = fs_write_all_fd((uv_file)(int)Ant_Value_AsNumberUnchecked(fd_val), data, len);
+  if (result < 0) return fs_rejected_promise(js, fs_mk_uv_error(js, result, "write", NULL, NULL));
 
   return fs_resolved_promise(js, Ant_Value_Undefined);
 }
@@ -2481,20 +2501,41 @@ static void on_open_for_read(uv_fs_t *uv_req) {
   }
 }
 
+static void on_write_complete(uv_fs_t *uv_req);
+
+static int fs_write_next_chunk(fs_request_t *req) {
+  uv_buf_t buf = fs_write_buf(req->data + req->buf_offset, req->data_len - req->buf_offset);
+  return uv_fs_write(req->uv_req.loop, &req->uv_req, req->fd, &buf, 1, -1, on_write_complete);
+}
+
+static void fs_write_close_and_complete(fs_request_t *req) {
+  int closed = fs_close_sync(req->fd);
+  if (closed < 0 && !req->failed) {
+    fs_request_fail(req, closed);
+    req->syscall = "close";
+  }
+
+  req->completed = 1;
+  complete_request(req);
+}
+
 static void on_write_complete(uv_fs_t *uv_req) {
   GC_UV_CALLBACK();
   fs_request_t *req = (fs_request_t *)uv_req->data;
-  
-  if (uv_req->result < 0) {
-    fs_request_fail(req, (int)uv_req->result);
+  ssize_t n = uv_req->result;
+  uv_fs_req_cleanup(uv_req);
+
+  int result = n < 0 ? (int)n : 0;
+  if (n >= 0) {
+    req->buf_offset += (size_t)n;
+    if (req->buf_offset < req->data_len) {
+      result = n == 0 ? UV_EIO : fs_write_next_chunk(req);
+      if (result >= 0) return;
+    }
   }
-  
-  uv_fs_t close_req;
-  uv_fs_close(uv_req->loop, &close_req, req->fd, NULL);
-  uv_fs_req_cleanup(&close_req);
-  
-  req->completed = 1;
-  complete_request(req);
+
+  if (result < 0) fs_request_fail(req, result);
+  fs_write_close_and_complete(req);
 }
 
 static void on_open_for_write(uv_fs_t *uv_req) {
@@ -2510,17 +2551,10 @@ static void on_open_for_write(uv_fs_t *uv_req) {
   req->fd = (int)uv_req->result;
   uv_fs_req_cleanup(uv_req);
   
-  uv_buf_t buf = uv_buf_init(req->data, (unsigned int)req->data_len);
-  int write_result = uv_fs_write(uv_req->loop, uv_req, req->fd, &buf, 1, 0, on_write_complete);
-  
+  int write_result = fs_write_next_chunk(req);
   if (write_result < 0) {
     fs_request_fail(req, write_result);
-    req->completed = 1;
-    uv_fs_t close_req;
-    uv_fs_close(uv_req->loop, &close_req, req->fd, NULL);
-    uv_fs_req_cleanup(&close_req);
-    complete_request(req);
-    return;
+    fs_write_close_and_complete(req);
   }
 }
 
@@ -2985,30 +3019,6 @@ static ant_value_t fs_open_sync(ant_t *js, const char *path, int flags, int mode
   *out = fd;
 
   return Ant_Value_Undefined;
-}
-
-static int fs_close_sync(uv_file fd) {
-  uv_fs_t req;
-  int rc = uv_fs_close(NULL, &req, fd, NULL);
-  uv_fs_req_cleanup(&req);
-  return rc;
-}
-
-static int fs_write_all_fd(uv_file fd, const char *data, size_t len) {
-  uv_fs_t req;
-  size_t written = 0;
-
-  while (written < len) {
-    uv_buf_t buf = uv_buf_init((char *)data + written, (unsigned int)(len - written));
-    int rc = uv_fs_write(NULL, &req, fd, &buf, 1, -1, NULL);
-    uv_fs_req_cleanup(&req);
-
-    if (rc < 0) return rc;
-    if (rc == 0) return UV_EIO;
-    written += (size_t)rc;
-  }
-
-  return 0;
 }
 
 static ant_value_t builtin_fs_readFileSync(ant_params_t) {
@@ -5675,7 +5685,7 @@ static ant_value_t builtin_fs_writeSync(ant_params_t) {
       position = (int64_t)Ant_Value_AsNumberUnchecked(args[2]);
     
     uv_fs_t req;
-    uv_buf_t buf = uv_buf_init((char *)str, (unsigned int)str_len);
+    uv_buf_t buf = fs_write_buf(str, str_len);
     int result = uv_fs_write(js->loop, &req, fd, &buf, 1, position, NULL);
     uv_fs_req_cleanup(&req);
     
@@ -5699,7 +5709,7 @@ static ant_value_t builtin_fs_writeSync(ant_params_t) {
   }
   
   uv_fs_t req;
-  uv_buf_t buf = uv_buf_init((char *)(buf_data + offset), (unsigned int)length);
+  uv_buf_t buf = fs_write_buf(buf_data + offset, length);
   int result = uv_fs_write(js->loop, &req, fd, &buf, 1, io.position, NULL);
   uv_fs_req_cleanup(&req);
   
@@ -5764,7 +5774,7 @@ static ant_value_t builtin_fs_write_fd(ant_params_t) {
   
   Ant_List_Insert(&js->fs_requests, req);
   
-  uv_buf_t buf = uv_buf_init(req->data, (unsigned int)req->data_len);
+  uv_buf_t buf = fs_write_buf(req->data, req->data_len);
   int result = uv_fs_write(js->loop, &req->uv_req, req->fd, &buf, 1, position, on_write_fd_complete);
   
   if (result < 0) {
