@@ -71,7 +71,8 @@ function detachedInputs() {
 
   const cipherKey = new Uint8Array(new ArrayBuffer(32)).fill(3);
   const ivSource = { toString() { cipherKey.buffer.transfer(); return '0123456789abcdef'; } };
-  assert.throws(() => crypto.createCipheriv('aes-256-cbc', cipherKey, ivSource), /detached/);
+  assert.throws(() => crypto.createCipheriv('aes-256-cbc', cipherKey, ivSource), (error) => error.code === 'ERR_INVALID_ARG_TYPE');
+  assert.equal(cipherKey.byteLength, 32);
 
   const scryptSalt = new Uint8Array(new ArrayBuffer(8)).fill(5);
   const options = { get N() { scryptSalt.buffer.transfer(); return 2; }, r: 1, p: 1 };

@@ -277,6 +277,7 @@ export function targets() {
     'test_compile_program_facts.cjs',
     'test_class_field_function_names.cjs',
     'test_cron_continuation_error.cjs',
+    'test_crypto_cipher_validation.cjs',
     'test_crypto_digest_string_encodings.cjs',
     'test_crypto_instances.cjs',
     'test_crypto_random_uuid.cjs',
