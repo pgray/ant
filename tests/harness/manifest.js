@@ -185,6 +185,7 @@ export function targets() {
     'test_eval_deep_chain_import.mjs',
     'test_for_in_deep_prototype_chain.cjs',
     'test_for_in_enumeration_cache.cjs',
+    'test_tls_context_buffer_bounds.cjs',
     'test_tls_server.mjs',
     'test_tls_socket_rewrap.cjs',
     'test_tls_socket_readable.mjs',

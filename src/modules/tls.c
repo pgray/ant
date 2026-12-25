@@ -348,41 +348,37 @@ static void tls_socket_close(ant_tls_socket_t *socket) {
   tlsuv_stream_close(&socket->stream, tls_socket_close_cb);
 }
 
-static bool tls_value_bytes(
-  ant_t *js,
-  ant_value_t value,
-  const char **bytes_out,
-  size_t *len_out,
-  ant_value_t *error_out
-) {
-  ant_value_t str_value = 0;
-  const uint8_t *buffer_bytes = NULL;
+typedef struct {
+  char *data;
+  size_t len;
+} tls_bytes_t;
 
-  if (error_out) *error_out = Ant_Value_Undefined;
-  if (bytes_out) *bytes_out = NULL;
-  if (len_out) *len_out = 0;
+static void tls_bytes_free(tls_bytes_t *bytes) {
+  if (bytes->data) OPENSSL_cleanse(bytes->data, bytes->len);
+  free(bytes->data);
+}
 
-  if (vtype(value) == kTypeUndefined || vtype(value) == kTypeNull) return true;
-  if (buffer_source_get_bytes(js, value, &buffer_bytes, len_out)) {
-    if (bytes_out) *bytes_out = (const char *)buffer_bytes;
-    return true;
+// tlsuv tries its key and certificate inputs as file names first, so they must be NUL-terminated.
+static ant_value_t tls_value_bytes(ant_t *js, ant_value_t value, tls_bytes_t *out) {
+  if (is_nullish(value)) return Ant_Value_Undefined;
+
+  const uint8_t *bytes = NULL;
+  size_t len = 0;
+
+  if (!buffer_source_get_bytes(js, value, &bytes, &len)) {
+    ant_value_t str_value = js_tostring_val(js, value);
+    if (is_err(str_value)) return str_value;
+    bytes = (const uint8_t *)js_getstr(js, str_value, &len);
+    if (!bytes) return js_mkerr_typed(js, JS_ERR_TYPE, "Invalid TLS input");
   }
 
-  str_value = js_tostring_val(js, value);
-  if (is_err(str_value)) {
-    if (error_out) *error_out = str_value;
-    return false;
-  }
+  out->data = malloc(len + 1);
+  if (!out->data) return Ant_Error_CreateOutOfMemory(js);
+  if (len) memcpy(out->data, bytes, len);
+  out->data[len] = '\0';
+  out->len = len;
 
-  if (!bytes_out || !len_out) return true;
-  *bytes_out = js_getstr(js, str_value, len_out);
-  
-  if (!*bytes_out) {
-    if (error_out) *error_out = js_mkerr_typed(js, JS_ERR_TYPE, "Invalid TLS input");
-    return false;
-  }
-
-  return true;
+  return Ant_Value_Undefined;
 }
 
 static ant_value_t tls_stream_error(ant_tls_socket_t *socket, int status, const char *syscall) {
@@ -933,13 +929,12 @@ static ant_value_t tls_create_context(ant_t *js, ant_value_t options, tls_contex
   ant_value_t cert_v = Ant_Value_Undefined;
   ant_value_t partial_v = Ant_Value_Undefined;
   
-  const char *ca = NULL;
-  const char *key_data = NULL;
-  const char *cert_data = NULL;
-  
-  size_t ca_len = 0;
-  size_t key_len = 0;
-  size_t cert_len = 0;
+  tls_bytes_t ca = {0};
+  defer tls_bytes_free(&ca);
+  tls_bytes_t key = {0};
+  defer tls_bytes_free(&key);
+  tls_bytes_t cert = {0};
+  defer tls_bytes_free(&cert);
 
   if (vtype(options) != kTypeUndefined && vtype(options) != kTypeNull && vtype(options) != kTypeObject)
     return js_mkerr_typed(js, JS_ERR_TYPE, "TLS context options must be an object");
@@ -953,14 +948,17 @@ static ant_value_t tls_create_context(ant_t *js, ant_value_t options, tls_contex
     partial_v = js_get(js, options, "allowPartialChain");
   }
 
-  if (!tls_value_bytes(js, ca_v, &ca, &ca_len, &error)) return error;
-  if (mode == TLS_CONTEXT_SERVER_MTLS && (!ca || !ca_len)) return tls_missing_client_ca(js);
-  if (!tls_value_bytes(js, key_v, &key_data, &key_len, &error)) return error;
-  if (!tls_value_bytes(js, cert_v, &cert_data, &cert_len, &error)) return error;
+  error = tls_value_bytes(js, ca_v, &ca);
+  if (is_err(error)) return error;
+  if (mode == TLS_CONTEXT_SERVER_MTLS && !ca.len) return tls_missing_client_ca(js);
+  error = tls_value_bytes(js, key_v, &key);
+  if (is_err(error)) return error;
+  error = tls_value_bytes(js, cert_v, &cert);
+  if (is_err(error)) return error;
 
-  if (cert_data && !key_data)
+  if (cert.data && !key.data)
     return js_mkerr_typed(js, JS_ERR_TYPE, "TLS certificate requires a private key");
-  if (key_data && !cert_data)
+  if (key.data && !cert.data)
     return js_mkerr_typed(js, JS_ERR_TYPE, "TLS private key requires a certificate");
 
   wrap = calloc(1, sizeof(*wrap));
@@ -972,11 +970,11 @@ static ant_value_t tls_create_context(ant_t *js, ant_value_t options, tls_contex
     return js_mkerr_typed(js, JS_ERR_TYPE, "Failed to create TLS context");
   }
 
-  if (ca && wrap->ctx->set_ca_bundle(wrap->ctx, ca, ca_len) != 0) {
+  if (ca.data && wrap->ctx->set_ca_bundle(wrap->ctx, ca.data, ca.len) != 0) {
     error = js_mkerr_typed(js, JS_ERR_TYPE, "Failed to load TLS CA bundle");
     goto fail;
   }
-  wrap->has_ca = ca && ca_len > 0;
+  wrap->has_ca = ca.len > 0;
 
   if (wrap->ctx->allow_partial_chain && js_truthy(js, partial_v) &&
       wrap->ctx->allow_partial_chain(wrap->ctx, 1) != 0) {
@@ -984,14 +982,14 @@ static ant_value_t tls_create_context(ant_t *js, ant_value_t options, tls_contex
     goto fail;
   }
 
-  if (!key_data) goto done;
+  if (!key.data) goto done;
 
   if (!wrap->ctx->load_key) {
     error = js_mkerr_typed(js, JS_ERR_TYPE, "TLS engine does not support loading private keys");
     goto fail;
   }
 
-  if (wrap->ctx->load_key(&wrap->key, key_data, key_len) != 0) {
+  if (wrap->ctx->load_key(&wrap->key, key.data, key.len) != 0) {
     error = js_mkerr_typed(js, JS_ERR_TYPE, "Failed to load TLS private key: expected a PEM-encoded key");
     goto fail;
   }
@@ -1001,7 +999,7 @@ static ant_value_t tls_create_context(ant_t *js, ant_value_t options, tls_contex
     goto fail;
   }
 
-  if (wrap->ctx->load_cert(&wrap->cert, cert_data, cert_len) != 0) {
+  if (wrap->ctx->load_cert(&wrap->cert, cert.data, cert.len) != 0) {
     error = js_mkerr_typed(js, JS_ERR_TYPE, "Failed to load TLS certificate: expected a PEM-encoded certificate");
     goto fail;
   }
