@@ -570,6 +570,7 @@ export function targets() {
     'test_legacy_decimal_property_keys.cjs',
     'test_module_namespace_integrity.mjs',
     'test_napi_clear_exception.cjs',
+    'test_napi_threadsafe_blocking.cjs',
     'test_navigator_locks_threads.cjs',
     'test_native_async_waiters_gc.cjs',
     'test_native_completion_errors.cjs',

@@ -6,6 +6,8 @@ struct napi_tsfn_item {
   struct napi_tsfn_item *next;
 };
 
+static constexpr int TSFN_MAX_ITEMS_PER_WAKE = 1000;
+
 static struct napi_tsfn_item *Queue_Pop(napi_threadsafe_function tsfn, bool *finished) {
   uv_mutex_lock(&tsfn->mutex);
 
@@ -14,6 +16,7 @@ static struct napi_tsfn_item *Queue_Pop(napi_threadsafe_function tsfn, bool *fin
     tsfn->head = item->next;
     if (!tsfn->head) tsfn->tail = NULL;
     tsfn->queue_size--;
+    if (tsfn->max_queue_size > 0) uv_cond_signal(&tsfn->not_full);
   }
 
   *finished = tsfn->closing && tsfn->queue_size == 0;
@@ -31,6 +34,18 @@ static void Queue_Clear(napi_threadsafe_function tsfn) {
   tsfn->queue_size = 0;
 }
 
+// Threads still holding a reference may be blocked in a call, so the last one
+// out frees the function once the loop handle is gone.
+static void ThreadsafeFunction_UnlockAndMaybeFree(napi_threadsafe_function tsfn) {
+  bool unused = tsfn->finalized && tsfn->thread_count == 0;
+  uv_mutex_unlock(&tsfn->mutex);
+  if (!unused) return;
+
+  uv_cond_destroy(&tsfn->not_full);
+  uv_mutex_destroy(&tsfn->mutex);
+  free(tsfn);
+}
+
 static void ThreadsafeFunction_OnClose(uv_handle_t *handle) {
   napi_threadsafe_function tsfn = handle->data;
   napi_env env = tsfn->env;
@@ -41,12 +56,23 @@ static void ThreadsafeFunction_OnClose(uv_handle_t *handle) {
   else env->tsfns = tsfn->next;
   if (tsfn->next) tsfn->next->prev = tsfn->prev;
 
-  uv_mutex_destroy(&tsfn->mutex);
-  free(tsfn);
+  uv_mutex_lock(&tsfn->mutex);
+  tsfn->finalized = true;
+  ThreadsafeFunction_UnlockAndMaybeFree(tsfn);
 }
 
 static void ThreadsafeFunction_Close(napi_threadsafe_function tsfn) {
-  if (!uv_is_closing((uv_handle_t *)&tsfn->async)) uv_close((uv_handle_t *)&tsfn->async, ThreadsafeFunction_OnClose);
+  uv_mutex_lock(&tsfn->mutex);
+  bool close = !tsfn->handle_closing;
+  tsfn->handle_closing = true;
+  uv_mutex_unlock(&tsfn->mutex);
+
+  if (close) uv_close((uv_handle_t *)&tsfn->async, ThreadsafeFunction_OnClose);
+}
+
+// Called with the mutex held, which keeps the loop thread from closing the handle meanwhile.
+static void ThreadsafeFunction_Wake(napi_threadsafe_function tsfn) {
+  if (!tsfn->handle_closing) uv_async_send(&tsfn->async);
 }
 
 static void ThreadsafeFunction_Dispatch(napi_threadsafe_function tsfn, void *data) {
@@ -61,10 +87,17 @@ static void ThreadsafeFunction_OnAsync(uv_async_t *handle) {
   napi_threadsafe_function tsfn = handle->data;
   bool finished = false;
 
-  for (struct napi_tsfn_item *item; (item = Queue_Pop(tsfn, &finished)); free(item))
+  for (int i = 0; i < TSFN_MAX_ITEMS_PER_WAKE; i++) {
+    struct napi_tsfn_item *item = Queue_Pop(tsfn, &finished);
+    if (!item) {
+      if (finished) ThreadsafeFunction_Close(tsfn);
+      return;
+    }
     ThreadsafeFunction_Dispatch(tsfn, item->data);
+    free(item);
+  }
 
-  if (finished) ThreadsafeFunction_Close(tsfn);
+  uv_async_send(handle);
 }
 
 void Ant_Napi_CloseThreadsafeFunctions(napi_env env) {
@@ -73,6 +106,7 @@ void Ant_Napi_CloseThreadsafeFunctions(napi_env env) {
     tsfn->aborted = true;
     tsfn->closing = true;
     Queue_Clear(tsfn);
+    uv_cond_broadcast(&tsfn->not_full);
     uv_mutex_unlock(&tsfn->mutex);
 
     ThreadsafeFunction_Close(tsfn);
@@ -98,6 +132,8 @@ napi_create_threadsafe_function(
   }
 
   uv_mutex_init(&tsfn->mutex);
+  uv_cond_init(&tsfn->not_full);
+  tsfn->loop_thread = uv_thread_self();
   tsfn->async.data = tsfn;
   tsfn->env = env;
   tsfn->func_val = Napi_IsEmpty(func) ? Ant_Value_Undefined : Napi_Decode(func);
@@ -135,18 +171,28 @@ napi_call_threadsafe_function(
 
   uv_mutex_lock(&func->mutex);
   napi_status status = napi_ok;
-  if (func->closing || func->aborted) status = napi_closing;
-  else if (func->max_queue_size > 0 && func->queue_size >= func->max_queue_size) status = napi_queue_full;
-  else {
+
+  while (!func->closing && !func->aborted && func->max_queue_size > 0 && func->queue_size >= func->max_queue_size) {
+    uv_thread_t self = uv_thread_self();
+    if (mode == napi_tsfn_nonblocking) status = napi_queue_full;
+    else if (uv_thread_equal(&self, &func->loop_thread)) status = napi_would_deadlock;
+    if (status != napi_ok) break;
+    uv_cond_wait(&func->not_full, &func->mutex);
+  }
+
+  if (func->closing || func->aborted) {
+    status = napi_closing;
+    if (func->thread_count > 0) func->thread_count--;
+  } else if (status == napi_ok) {
     if (func->tail) func->tail->next = item;
     else func->head = item;
     func->tail = item;
     func->queue_size++;
+    ThreadsafeFunction_Wake(func);
   }
-  uv_mutex_unlock(&func->mutex);
+  ThreadsafeFunction_UnlockAndMaybeFree(func);
 
   if (status != napi_ok) free(item);
-  else uv_async_send(&func->async);
   return status;
 }
 
@@ -169,10 +215,12 @@ napi_release_threadsafe_function(napi_threadsafe_function func, napi_threadsafe_
   uv_mutex_lock(&func->mutex);
   if (mode == napi_tsfn_abort) func->aborted = true;
   if (func->thread_count > 0) func->thread_count--;
-  if (func->thread_count == 0 || func->aborted) func->closing = true;
-  uv_mutex_unlock(&func->mutex);
-
-  uv_async_send(&func->async);
+  if (func->thread_count == 0 || func->aborted) {
+    func->closing = true;
+    uv_cond_broadcast(&func->not_full);
+  }
+  ThreadsafeFunction_Wake(func);
+  ThreadsafeFunction_UnlockAndMaybeFree(func);
   return napi_ok;
 }
 

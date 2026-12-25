@@ -163,8 +163,12 @@ struct napi_threadsafe_function__ {
   size_t thread_count;
   bool closing;
   bool aborted;
+  bool handle_closing;
+  bool finalized;
+  uv_thread_t loop_thread;
   uv_async_t async;
   uv_mutex_t mutex;
+  uv_cond_t not_full;
   struct napi_tsfn_item *head;
   struct napi_tsfn_item *tail;
   struct napi_threadsafe_function__ *next;
