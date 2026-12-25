@@ -777,6 +777,7 @@ export function targets() {
     'test_rope_large_property_concat.cjs',
     'test_server_context_shape.cjs',
     'test_server_graceful_stop.cjs',
+    'test_server_host_header.cjs',
     'test_server_request_limits.cjs',
     'test_set_prototype_non_extensible.cjs',
     'test_shape_deep_chain.cjs',

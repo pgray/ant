@@ -5,6 +5,7 @@
 #include <strings.h>
 
 #include "ant.h"
+#include "ascii.h"
 #include "errors.h"
 #include "internal.h"
 #include "list.h"
@@ -154,6 +155,7 @@ void server_conn_send_status(ant_conn_t *conn, int status) {
 
   size_t len = 0;
   char *out = ant_http1_buffer_take(&buf, &len);
+  ant_conn_pause_read(conn);
   server_conn_write(conn, NULL, out, len, SERVER_WRITE_CLOSE);
 }
 
@@ -173,6 +175,60 @@ static bool conn_expects_continue(const ant_http1_parsed_request_t *parsed) {
   return false;
 }
 
+static bool host_name_valid(const char *host, size_t len) {
+  if (len == 0) return false;
+  if (host[0] == '[') {
+    char addr[INET6_ADDRSTRLEN];
+    unsigned char raw[16];
+    if (host[len - 1] != ']' || len - 2 >= sizeof(addr) || memchr(host, '%', len)) return false;
+
+    memcpy(addr, host + 1, len - 2);
+    addr[len - 2] = '\0';
+    return uv_inet_pton(AF_INET6, addr, raw) == 0;
+  }
+
+  for (size_t i = 0; i < len; i++) {
+    unsigned char ch = (unsigned char)host[i];
+    if (ant_ascii_is_alnum(ch) || strchr("-._~!$&'()*+,;=", ch)) continue;
+    if (ch != '%' || len - i < 3 || !ant_ascii_is_xdigit(host[i + 1]) || !ant_ascii_is_xdigit(host[i + 2])) return false;
+    i += 2;
+  }
+  return true;
+}
+
+// uri-host [ ":" port ], or empty when the target has no authority (RFC 9112, 3.2)
+static bool host_header_valid(const char *value) {
+  size_t len = strlen(value);
+  while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
+  if (len == 0) return true;
+
+  const char *end = value + len;
+  const char *bracket = value[0] == '[' ? memchr(value, ']', len) : NULL;
+  const char *host_end = bracket ? bracket + 1 : memchr(value, ':', len);
+
+  if (!host_end) host_end = end;
+  if (!host_name_valid(value, (size_t)(host_end - value))) return false;
+  if (host_end == end) return true;
+  if (*host_end != ':') return false;
+
+  unsigned port = 0;
+  for (const char *p = host_end + 1; p < end; p++) {
+    if (!ant_ascii_is_digit(*p)) return false;
+    port = port * 10u + (unsigned)(*p - '0');
+    if (port > UINT16_MAX) return false;
+  }
+  return true;
+}
+
+static bool conn_host_valid(const ant_http1_parsed_request_t *parsed) {
+  size_t count = 0;
+  for (const ant_http_header_t *hdr = parsed->headers; hdr; hdr = hdr->next)
+    if (strcasecmp(hdr->name, "host") == 0) count++;
+
+  if (count == 0) return parsed->http_major == 1 && parsed->http_minor == 0;
+  return count == 1 && (parsed->canonical_host || host_header_valid(parsed->host));
+}
+
 static void conn_dispatch(server_conn_t *cs, ant_http1_parsed_request_t *parsed, size_t consumed_len, bool streaming) {
   server_runtime_t *server = cs->server;
   server_request_t *req = &cs->request;
@@ -183,6 +239,12 @@ static void conn_dispatch(server_conn_t *cs, ant_http1_parsed_request_t *parsed,
   bool head_only = parsed->method && strcmp(parsed->method, "HEAD") == 0;
   bool expect_continue = streaming && conn_expects_continue(parsed);
   ant_http_header_t *raw_headers = NULL;
+
+  if (!conn_host_valid(parsed)) {
+    ant_http1_free_parsed_request(parsed);
+    server_conn_send_status(conn, 400);
+    return;
+  }
 
   if (!server_network_capture_request(parsed->headers, &raw_headers)) {
     ant_http1_free_parsed_request(parsed);
