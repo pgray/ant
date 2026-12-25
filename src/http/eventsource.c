@@ -119,7 +119,6 @@ static bool dispatch_event(ant_sse_parser_t *parser, ant_sse_message_cb cb, void
 }
 
 static bool parser_process_line(ant_sse_parser_t *parser, const char *line, size_t len, ant_sse_message_cb cb, void *user_data) {
-  if (len > 0 && line[len - 1] == '\r') len--;
   if (len == 0) return dispatch_event(parser, cb, user_data);
   if (line[0] == ':') return true;
 
@@ -153,17 +152,33 @@ static bool parser_process_line(ant_sse_parser_t *parser, const char *line, size
   return true;
 }
 
+// lines end with LF, CR or CRLF, and a CRLF may be split between two chunks
 bool ant_sse_parser_feed(ant_sse_parser_t *parser, const char *chunk, size_t len, ant_sse_message_cb cb, void *user_data) {
   if (!parser || (!chunk && len > 0)) return false;
-  
-  while (len > 0) {
-    const char *newline = memchr(chunk, '\n', len);
-    size_t part = newline ? (size_t)(newline - chunk) : len;
+
+  const char *end = chunk + len;
+  const char *lf = NULL;
+  const char *cr = NULL;
+
+  while (chunk < end) {
+    if (parser->after_cr) {
+      parser->after_cr = false;
+      if (*chunk == '\n' && ++chunk == end) break;
+    }
+
+    if (!lf || lf < chunk) lf = memchr(chunk, '\n', (size_t)(end - chunk));
+    if (!lf) lf = end;
+    if (!cr || cr < chunk) cr = memchr(chunk, '\r', (size_t)(end - chunk));
+    if (!cr) cr = end;
+
+    const char *line_end = cr < lf ? cr : lf;
+    size_t part = (size_t)(line_end - chunk);
     size_t budget = parser->max_event_size - parser->data_len;
 
     if (parser->line_len > budget || part > budget - parser->line_len) return false;
-    if (!newline) return append_bytes(&parser->line, &parser->line_len, &parser->line_cap, chunk, part);
+    if (line_end == end) return append_bytes(&parser->line, &parser->line_len, &parser->line_cap, chunk, part);
 
+    parser->after_cr = *line_end == '\r';
     if (parser->line_len == 0) {
       if (!parser_process_line(parser, chunk, part, cb, user_data)) return false;
     } else {
@@ -173,27 +188,23 @@ bool ant_sse_parser_feed(ant_sse_parser_t *parser, const char *chunk, size_t len
       if (!parser_process_line(parser, parser->line, line_len, cb, user_data)) return false;
     }
 
-    chunk = newline + 1;
-    len -= part + 1;
+    chunk = line_end + 1;
   }
-  
+
   return true;
 }
 
-static bool append_field_lines(char **buf, size_t *len, size_t *cap, const char *field, const char *value) {
-  const char *start = value ? value : "";
-  const char *p = start;
+static bool append_prefixed_lines(char **buf, size_t *len, size_t *cap, const char *prefix, const char *value) {
+  const char *p = value ? value : "";
 
   do {
-    const char *line_end = strchr(p, '\n');
-    size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-    if (line_len > 0 && p[line_len - 1] == '\r') line_len--;
-    if (!append_bytes(buf, len, cap, field, strlen(field))) return false;
-    if (!append_bytes(buf, len, cap, ": ", 2)) return false;
+    size_t line_len = strcspn(p, "\r\n");
+    if (!append_bytes(buf, len, cap, prefix, strlen(prefix))) return false;
     if (!append_bytes(buf, len, cap, p, line_len)) return false;
     if (!append_bytes(buf, len, cap, "\n", 1)) return false;
-    if (!line_end) break;
-    p = line_end + 1;
+    p += line_len;
+    if (*p == '\r' && p[1] == '\n') p++;
+    if (*p) p++;
   } while (*p);
 
   return true;
@@ -211,10 +222,10 @@ char *ant_sse_format_event(
   size_t cap = 0;
 
   if (out_len) *out_len = 0;
-  if (event && *event && !append_field_lines(&buf, &len, &cap, "event", event)) goto oom;
-  if (id && !append_field_lines(&buf, &len, &cap, "id", id)) goto oom;
-  if (retry && *retry && !append_field_lines(&buf, &len, &cap, "retry", retry)) goto oom;
-  if (!append_field_lines(&buf, &len, &cap, "data", data ? data : "")) goto oom;
+  if (event && *event && !append_prefixed_lines(&buf, &len, &cap, "event: ", event)) goto oom;
+  if (id && !append_prefixed_lines(&buf, &len, &cap, "id: ", id)) goto oom;
+  if (retry && *retry && !append_prefixed_lines(&buf, &len, &cap, "retry: ", retry)) goto oom;
+  if (!append_prefixed_lines(&buf, &len, &cap, "data: ", data)) goto oom;
   if (!append_bytes(&buf, &len, &cap, "\n", 1)) goto oom;
 
   if (out_len) *out_len = len;
@@ -229,20 +240,9 @@ char *ant_sse_format_comment(const char *comment, size_t *out_len) {
   char *buf = NULL;
   size_t len = 0;
   size_t cap = 0;
-  const char *value = comment ? comment : "";
-  const char *p = value;
 
   if (out_len) *out_len = 0;
-  do {
-    const char *line_end = strchr(p, '\n');
-    size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-    if (line_len > 0 && p[line_len - 1] == '\r') line_len--;
-    if (!append_bytes(&buf, &len, &cap, ": ", 2)) goto oom;
-    if (!append_bytes(&buf, &len, &cap, p, line_len)) goto oom;
-    if (!append_bytes(&buf, &len, &cap, "\n", 1)) goto oom;
-    if (!line_end) break;
-    p = line_end + 1;
-  } while (*p);
+  if (!append_prefixed_lines(&buf, &len, &cap, ": ", comment)) goto oom;
   if (!append_bytes(&buf, &len, &cap, "\n", 1)) goto oom;
 
   if (out_len) *out_len = len;

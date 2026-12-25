@@ -27,6 +27,7 @@ typedef struct {
   char *last_event_id;
   uint32_t retry;
   bool has_retry;
+  bool after_cr;
 } ant_sse_parser_t;
 
 typedef bool (*ant_sse_message_cb)(

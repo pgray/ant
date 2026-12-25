@@ -846,6 +846,7 @@ export function targets() {
     'test_spec_builtin_semantics.cjs',
     'test_spec_operator_semantics.cjs',
     'test_spread_memory_pressure.cjs',
+    'test_sse_line_endings.cjs',
     'test_stack_column_backward_utf8.cjs',
     'test_stack_new_prefix.cjs',
     'test_stack_new_prefix_entries.cjs',
