@@ -19,8 +19,7 @@ void cleanup_websocket_module(ant_t *js);
 void gc_mark_websocket(ant_t *js, gc_mark_fn mark);
 
 ant_value_t ant_websocket_accept_server(
-  ant_t *js, ant_conn_t *conn,
-  ant_value_t request_obj,
+  ant_t *js, ant_value_t request_obj,
   const char *protocol,
   const ant_websocket_server_options_t *options
 );
@@ -28,6 +27,6 @@ ant_value_t ant_websocket_accept_server(
 bool ant_websocket_server_ping(ant_value_t socket_obj);
 bool ant_websocket_server_idle_close(ant_t *js, ant_value_t socket_obj);
 
-void ant_websocket_server_open(ant_t *js, ant_value_t socket_obj);
+void ant_websocket_server_open(ant_t *js, ant_value_t socket_obj, ant_conn_t *conn);
 void ant_websocket_server_on_close(ant_t *js, ant_value_t socket_obj);
 void ant_websocket_server_on_read(ant_t *js, ant_value_t socket_obj, ant_conn_t *conn);

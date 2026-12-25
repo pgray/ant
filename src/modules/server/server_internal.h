@@ -63,6 +63,7 @@ struct server_request_s {
   ant_value_t body_pull;
   ant_value_t body_cancel;
   ant_value_t body_waiter;
+  ant_value_t websocket_obj;
 
   ant_http_header_t *raw_headers;
   ant_http1_buffer_t pending;
@@ -166,6 +167,7 @@ void server_response_cancel_body(server_request_t *req, const char *message);
 
 ant_value_t server_upgrade_websocket(ant_params_t);
 void server_websocket_send_upgrade(server_request_t *req, ant_value_t response_obj);
+void server_websocket_abandon(server_request_t *req);
 void server_websocket_open(server_conn_t *cs, server_request_t *req);
 bool server_websocket_on_timeout(server_conn_t *cs);
 

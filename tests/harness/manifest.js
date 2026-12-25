@@ -915,6 +915,7 @@ export function targets() {
     'test_websocket_handlers.cjs',
     'test_websocket_server_closing_writes.cjs',
     'test_websocket_server_frames.cjs',
+    'test_websocket_server_unopened.cjs',
     'test_wire_blob_share.cjs',
     'test_wire_define_semantics.cjs',
     'test_wire_transfer_move.cjs',

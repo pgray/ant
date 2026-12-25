@@ -901,6 +901,9 @@ static ant_value_t js_websocket_close(ant_params_t) {
     uint8_t *frame = ant_ws_encode_close_frame(code, reason, false, &frame_len);
     if (frame) ant_conn_write(ws->server_conn, (char *)frame, frame_len, NULL, NULL);
     ant_conn_shutdown(ws->server_conn);
+  } else {
+    ws->close_code = code;
+    snprintf(ws->close_reason, sizeof(ws->close_reason), "%s", reason ? reason : "");
   }
   return Ant_Value_Undefined;
 }
@@ -975,16 +978,15 @@ static ant_value_t js_close_event_ctor(ant_params_t) {
 }
 
 ant_value_t ant_websocket_accept_server(
-  ant_t *js, ant_conn_t *conn, ant_value_t request_obj, 
+  ant_t *js, ant_value_t request_obj,
   const char *protocol, const ant_websocket_server_options_t *options
 ) {
   ant_value_t obj = websocket_create_object(js);
   websocket_state_t *ws = websocket_state_new(js, obj);
   if (!ws) return Ant_Error_CreateOutOfMemory(js);
   
-  ws->server_conn = conn;
   ws->request_obj = request_obj;
-  ws->ready_state = WS_CONNECTING;
+  ws->close_code = 1000;
   
   if (options) {
     ws->max_payload_len = options->max_payload_len;
@@ -1000,10 +1002,16 @@ ant_value_t ant_websocket_accept_server(
   return obj;
 }
 
-void ant_websocket_server_open(ant_t *js, ant_value_t socket_obj) {
+void ant_websocket_server_open(ant_t *js, ant_value_t socket_obj, ant_conn_t *conn) {
   websocket_state_t *ws = websocket_data(socket_obj);
   if (!ws) return;
   
+  ws->server_conn = conn;
+  if (ws->ready_state != WS_CONNECTING) {
+    websocket_server_close_with_code(ws, conn, ws->close_code, ws->close_reason);
+    return;
+  }
+
   ws->ready_state = WS_OPEN;
   websocket_sync_state(js, ws);
   websocket_emit_simple(js, ws, WS_HANDLER_OPEN);
@@ -1041,8 +1049,10 @@ bool ant_websocket_server_idle_close(ant_t *js, ant_value_t socket_obj) {
 void ant_websocket_server_on_close(ant_t *js, ant_value_t socket_obj) {
   websocket_state_t *ws = websocket_data(socket_obj);
   if (!ws) return;
+
+  bool clean = ws->server_conn && ws->ready_state == WS_CLOSING;
   ws->server_conn = NULL;
-  websocket_emit_close(js, ws, 1000, "", true);
+  websocket_emit_close(js, ws, clean ? 1000 : 1006, "", clean);
   Ant_List_Remove(ws);
 }
 

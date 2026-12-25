@@ -57,6 +57,7 @@ static void conn_schedule_drain(server_conn_t *cs) {
 void server_conn_request_complete(server_conn_t *cs, server_request_t *req) {
   ant_conn_t *conn = cs->conn;
 
+  server_websocket_abandon(req);
   ant_conn_consume(conn, req->consumed_len);
   ant_http1_conn_parser_reset(&cs->parser);
   cs->active_req = NULL;
@@ -379,6 +380,7 @@ static void conn_on_close(ant_conn_t *conn, void *user_data) {
 
       req->conn = NULL;
       cs->active_req = NULL;
+      server_websocket_abandon(req);
 
       if (server->js->destroying) req->refs = 1;
       server_request_release(req);

@@ -476,6 +476,7 @@ void gc_mark_server(ant_t *js, gc_mark_fn mark) {
       mark(js, req->body_pull);
       mark(js, req->body_cancel);
       mark(js, req->body_waiter);
+      mark(js, req->websocket_obj);
     }
 
     for (ant_conn_t *conn = server->listener.connections; conn; conn = conn->next) {

@@ -51,6 +51,7 @@ void server_request_reset(server_request_t *req) {
     .body_pull = Ant_Value_Undefined,
     .body_cancel = Ant_Value_Undefined,
     .body_waiter = Ant_Value_Undefined,
+    .websocket_obj = Ant_Value_Undefined,
   };
 }
 

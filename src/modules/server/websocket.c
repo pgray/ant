@@ -52,8 +52,9 @@ static ant_value_t websocket_accept(
       ant_ws_header_contains_extension(extensions, "permessage-deflate"),
   };
 
-  ant_value_t socket = ant_websocket_accept_server(js, req->conn, request_obj, protocol, &options);
+  ant_value_t socket = ant_websocket_accept_server(js, request_obj, protocol, &options);
   if (is_err(socket)) return socket;
+  req->websocket_obj = socket;
 
   ant_value_t headers = headers_create_empty(js);
   if (is_err(headers)) return headers;
@@ -93,8 +94,10 @@ ant_value_t server_upgrade_websocket(ant_params_t) {
     return js_mkerr_typed(js, JS_ERR_TYPE, "upgradeWebSocket requires a Request");
 
   server_request_t *req = server_request_find(server, request_obj);
-  if (!req || !req->conn)
+  if (!req || !req->conn || req->response_started)
     return js_mkerr_typed(js, JS_ERR_TYPE, "Request is no longer upgradeable");
+  if (is_object_type(req->websocket_obj))
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Request has already been upgraded");
 
   const ant_http_header_t *request_headers = headers_data_http_view(headers_get_data(request_get_headers(request_obj)));
   const char *key = NULL;
@@ -160,6 +163,14 @@ void server_websocket_send_upgrade(server_request_t *req, ant_value_t response_o
   server_conn_write(req->conn, req, out, len, SERVER_WRITE_UPGRADE);
 }
 
+void server_websocket_abandon(server_request_t *req) {
+  ant_value_t socket = req->websocket_obj;
+  if (!is_object_type(socket)) return;
+
+  req->websocket_obj = Ant_Value_Undefined;
+  ant_websocket_server_on_close(req->server->js, socket);
+}
+
 void server_websocket_open(server_conn_t *cs, server_request_t *req) {
   ant_t *js = cs->server->js;
   ant_conn_t *conn = cs->conn;
@@ -170,11 +181,12 @@ void server_websocket_open(server_conn_t *cs, server_request_t *req) {
 
   cs->websocket_obj = socket;
   cs->active_req = NULL;
+  req->websocket_obj = Ant_Value_Undefined;
 
   uint64_t idle_timeout_ms = req->websocket_idle_timeout_ms;
   ant_conn_set_timeout_reads_only(conn, true);
   ant_conn_set_timeout_ms(conn, idle_timeout_ms > 1 ? idle_timeout_ms / 2 : idle_timeout_ms);
-  ant_websocket_server_open(js, socket);
+  ant_websocket_server_open(js, socket, conn);
   server_request_release(req);
   ant_conn_resume_read(conn);
 
