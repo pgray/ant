@@ -436,35 +436,32 @@ static ant_value_t js_buffer_toJSON(ant_params_t) {
   return result;
 }
 
+static bool buffer_string_range(const TypedArrayData *ta, const ant_value_t *args, int nargs, size_t *start, size_t *len) {
+  if (!Ant_Buffer_ViewIsLive(ta)) return false;
+  buffer_string_bounds(
+    nargs > 1 ? args[1] : Ant_Value_Undefined,
+    nargs > 2 ? args[2] : Ant_Value_Undefined,
+    ta->byte_length, start, len
+  );
+  return *len > 0;
+}
+
 static ant_value_t js_buffer_toString(ant_params_t) {
   TypedArrayData *ta_data = buffer_get_typedarray_data(call_this);
   if (!ta_data) return js_mkerr(js, "Invalid Buffer");
   
-  if (!Ant_Buffer_ViewIsLive(ta_data)) return js_mkstr(js, "", 0);
-  
-  size_t start = 0;
-  size_t len = 0;
-  
-  buffer_string_bounds(
-    nargs > 1 ? args[1] : Ant_Value_Undefined,
-    nargs > 2 ? args[2] : Ant_Value_Undefined,
-    ta_data->byte_length,
-    &start, &len
-  );
-  
-  if (len == 0) return js_mkstr(js, "", 0);
+  size_t start = 0, len = 0;
+  if (!buffer_string_range(ta_data, args, nargs, &start, &len)) return js_mkstr(js, "", 0);
   
   BufferEncoding encoding = ENC_UTF8;
   if (nargs > 0 && vtype(args[0]) != kTypeUndefined) {
     ant_value_t checked = buffer_require_encoding(js, args[0], &encoding);
     if (is_err(checked)) return checked;
+    // converting the encoding to a string may have detached or shrunk the buffer
+    if (vtype(args[0]) != kTypeString && !buffer_string_range(ta_data, args, nargs, &start, &len)) return js_mkstr(js, "", 0);
   }
   
-  uint8_t *data = 
-    ta_data->buffer->data + 
-    ta_data->byte_offset + start;
-  
-  return buffer_bytes_to_string_enc(js, data, len, encoding);
+  return buffer_bytes_to_string_enc(js, ta_data->buffer->data + ta_data->byte_offset + start, len, encoding);
 }
 
 static ant_value_t js_buffer_utf8Slice(ant_params_t) {
@@ -678,6 +675,8 @@ static ant_value_t js_buffer_fill(ant_params_t) {
       encoding_val = end_val;
       end_val = Ant_Value_Undefined;
     }
+    if (vtype(encoding_val) != kTypeString && !is_undefined(encoding_val) && !is_null(encoding_val))
+      return Ant_Error_CreateInvalidArgType(js, "encoding", "of type string", encoding_val);
   } else encoding_val = Ant_Value_Undefined;
 
   size_t start = 0, end = len;

@@ -98,7 +98,11 @@ static ant_value_t base64_options(
       return js_mkerr_typed(js, JS_ERR_TYPE, "lastChunkHandling must be \"loose\", \"strict\", or \"stop-before-partial\"");
   }
 
-  if (omit_padding) *omit_padding = js_truthy(js, js_get(js, options, "omitPadding"));
+  if (omit_padding) {
+    ant_value_t omit = js_get(js, options, "omitPadding");
+    if (is_err(omit)) return omit;
+    *omit_padding = js_truthy(js, omit);
+  }
   return Ant_Value_Undefined;
 }
 
@@ -152,13 +156,15 @@ static ant_value_t js_uint8array_toBase64(ant_params_t) {
   
   if (!ta_data || ta_data->type != TYPED_ARRAY_UINT8)
     return js_mkerr(js, "Uint8Array.prototype.toBase64 called on incompatible receiver");
-  uint8_t *data; size_t len;
-  if (!Ant_Buffer_GetViewBytes(ta_data, &data, &len))
-    return js_mkerr(js, "Cannot read from detached Uint8Array");
 
   bool url, omit_padding;
   ant_value_t checked = base64_options(js, nargs > 0 ? args[0] : Ant_Value_Undefined, &url, NULL, &omit_padding);
   if (is_err(checked)) return checked;
+
+  // reading the options runs user code, so the bytes are looked up after it
+  uint8_t *data; size_t len;
+  if (!Ant_Buffer_GetViewBytes(ta_data, &data, &len))
+    return js_mkerr(js, "Cannot read from detached Uint8Array");
 
   size_t out_len = 0;
   char *encoded = ant_base64_encode(data, len, &out_len);
