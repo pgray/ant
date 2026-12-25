@@ -280,6 +280,7 @@ typedef iter_action_t (*iter_callback_t)(ant_t *js, ant_value_t value, void *ctx
 ant_value_t js_iter_foreach(ant_t *js, ant_value_t iterable, iter_callback_t cb, void *ctx);
 
 ant_value_t js_make_data_cfunc(ant_t *js, ant_value_t data, ant_cfunc_t fn);
+ant_value_t js_make_anonymous_cfunc(ant_t *js, ant_value_t data, ant_cfunc_t fn, int length);
 bool js_obj_extra_reserve(ant_object_t *obj, uint8_t capacity);
 ant_value_t js_mkobj_from_template(ant_t *js, ant_value_t tmpl);
 

@@ -11,6 +11,7 @@
 ANT_BUILTIN(process_env)
 ANT_BUILTIN(buffer_proto)
 ANT_BUILTIN(arguments_template)
+ANT_REALM_BUILTIN(anonymous_cfunc_template)
 ANT_REALM_BUILTIN(data_desc_template)
 ANT_REALM_BUILTIN(accessor_desc_template)
 ANT_BUILTIN(arguments_iter_template)

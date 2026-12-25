@@ -27,21 +27,50 @@ ant_value_t setup_func_prototype(ant_t *js, ant_value_t func) {
   return setup_func_prototype_property(js, func, true);
 }
 
-ant_value_t js_make_data_cfunc(ant_t *js, ant_value_t data, ant_cfunc_t fn) {
-  GC_ROOT_SCOPE(root_mark, js);
-  GC_ROOT_PIN(js, data);
-
-  ant_value_t obj = mkobj(js, 0);
+// The caller has a root scope open and has pinned data.
+static inline ant_value_t data_cfunc_from_object(ant_t *js, ant_value_t obj, ant_value_t data, ant_cfunc_t fn) {
   if (is_err(obj)) return obj;
-
   GC_ROOT_PIN(js, obj);
   obj_extra_reserve(js_obj_ptr(obj), 3);
   js_set_slot(obj, SLOT_DATA, data);
   js_set_slot(obj, SLOT_CFUNC, js_mkfun_dyn(fn));
 
-  ant_value_t func = js_obj_to_func(js, obj);
-  
-  return func;
+  return js_obj_to_func(js, obj);
+}
+
+ant_value_t js_make_data_cfunc(ant_t *js, ant_value_t data, ant_cfunc_t fn) {
+  GC_ROOT_SCOPE(root_mark, js);
+  GC_ROOT_PIN(js, data);
+  return data_cfunc_from_object(js, mkobj(js, 0), data, fn);
+}
+
+static ant_value_t anonymous_cfunc_template(ant_t *js) {
+  ant_value_t cached = js->builtins.anonymous_cfunc_template;
+  if (vtype(cached) == kTypeObject) return cached;
+
+  GC_ROOT_SCOPE(root_mark, js);
+  ant_value_t seed = js_mkobj_with_proto(js, js->sym.function_proto);
+  if (is_err(seed)) return seed;
+  GC_ROOT_PIN(js, seed);
+
+  ant_value_t status = js_define_function_length(js, seed, 0);
+  if (!is_err(status)) status = js_set_function_name(js, seed, "", 0);
+  if (is_err(status)) return status;
+
+  js->builtins.anonymous_cfunc_template = seed;
+  return seed;
+}
+
+// CreateBuiltinFunction for spec closures: own "length" and an empty "name".
+ant_value_t js_make_anonymous_cfunc(ant_t *js, ant_value_t data, ant_cfunc_t fn, int length) {
+  GC_ROOT_SCOPE(root_mark, js);
+  GC_ROOT_PIN(js, data);
+  ant_value_t seed = anonymous_cfunc_template(js);
+  if (is_err(seed)) return seed;
+
+  ant_value_t obj = js_mkobj_from_template(js, seed);
+  if (!is_err(obj)) ant_object_prop_set_unchecked(js_obj_ptr(obj), 0, Ant_Value_FromNumber(length));
+  return data_cfunc_from_object(js, obj, data, fn);
 }
 
 static inline ant_value_t js_cfunc_value(const ant_cfunc_meta_t *stored) {
