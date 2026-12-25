@@ -1579,8 +1579,10 @@ static ant_value_t set_difference(ant_params_t) {
     return out;
   }
 
+  // unlike union and symmetricDifference, the copy comes before keys() is called
+  if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
+
   if (scan) {
-    if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
     set_iterator_state_t it;
     collections_set_iter_open(&it, out_set, ITER_TYPE_SET_VALUES);
     ant_value_t result = out;
@@ -1604,7 +1606,6 @@ static ant_value_t set_difference(ant_params_t) {
   set_record_keys_t keys;
   ant_value_t opened = set_record_open_keys(js, &other, &keys);
   if (is_err(opened)) return opened;
-  if (!set_result_copy(js, out_set, this_set)) return Ant_Error_CreateOutOfMemory(js);
   set_build_ctx_t build = { out_set, this_set };
   ant_value_t result = set_record_each_key(js, &keys, set_delete_key_cb, &build);
 

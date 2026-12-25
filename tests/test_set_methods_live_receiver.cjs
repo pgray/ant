@@ -1,6 +1,6 @@
 const assert = require('node:assert');
 
-// the receiver is copied after keys() ran, not before
+// union and symmetricDifference copy the receiver after calling keys(), difference before
 function replaceDuringKeys(method) {
   const set = new Set([1, 2, 3]);
   const other = {
@@ -12,8 +12,9 @@ function replaceDuringKeys(method) {
   };
   return [...set[method](other)];
 }
-for (const method of ['union', 'symmetricDifference', 'difference'])
+for (const method of ['union', 'symmetricDifference'])
   assert.deepStrictEqual(replaceDuringKeys(method), [4], method);
+assert.deepStrictEqual(replaceDuringKeys('difference'), [1, 2, 3]);
 
 // difference asks about every original element, whatever has() does to the set
 {

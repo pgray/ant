@@ -59,7 +59,8 @@ function churn() {
   const t = new Set([1, 2, 3, 4]);
   const deleting = { ...other, has(value) { t.delete(value + 1); return false; } };
   assert.deepStrictEqual([...t.difference(deleting)], [1, 2, 3, 4]);
-  assert.deepStrictEqual([...t], [1, 3]);
+  // the spec walks the copy, so has() is called for the deleted values too (V8 walks the set itself)
+  assert.deepStrictEqual([...t], [1]);
   assert.strictEqual(new Set([1, 2]).isSubsetOf({ ...other, has: () => true }), true);
 
   class Odd extends Set {
