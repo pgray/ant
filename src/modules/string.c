@@ -11,6 +11,7 @@
 #include "builder.h"
 #include "numbers.h"
 #include "arrays.h"
+#include "index.h"
 #include "convert.h"
 #include "props.h"
 #include "proto.h"
@@ -52,11 +53,11 @@ static ant_value_t builtin_String(ant_params_t) {
   if (nargs == 0) sval = js_mkstr(js, "", 0);
   else if (vtype(args[0]) == kTypeString) sval = args[0];
   
-  else if (vtype(args[0]) == kTypeSymbol) {
+  else if (vtype(args[0]) == kTypeSymbol && vtype(call_new_target) == kTypeUndefined) {
     sval = js_symbol_to_string(js, args[0]);
     if (is_err(sval)) return sval;
   } else {
-    sval = coerce_to_str(js, args[0]);
+    sval = js_template_to_string(js, args[0]);
     if (is_err(sval)) return sval;
   }
   
@@ -494,6 +495,7 @@ static ant_value_t builtin_string_substr(ant_params_t) {
   if (nargs < 1) return str;
   
   double d_start = js_to_number(js, args[0]);
+  if (Ant_Exception_Pending(js)) return Ant_Exception_Current(js);
   if (isnan(d_start)) d_start = 0;
   else d_start = trunc(d_start);
 
@@ -511,6 +513,7 @@ static ant_value_t builtin_string_substr(ant_params_t) {
   ant_offset_t len = (ant_offset_t)utf16_len - start;
   if (nargs >= 2 && vtype(args[1]) != kTypeUndefined) {
     double d = js_to_number(js, args[1]);
+    if (Ant_Exception_Pending(js)) return Ant_Exception_Current(js);
     if (isnan(d) || d <= 0) len = 0;
     else if (d < (double)len) len = (ant_offset_t)d;
   }
@@ -1149,6 +1152,7 @@ static ant_value_t builtin_string_codePointAt(ant_params_t) {
   if (is_err(str)) return str;
   
   double idx_d = nargs < 1 ? 0.0 : js_to_number(js, args[0]);
+  if (Ant_Exception_Pending(js)) return Ant_Exception_Current(js);
   if (isnan(idx_d)) idx_d = 0.0;
   if (isinf(idx_d) || idx_d > (double)LONG_MAX) return Ant_Value_Undefined;
   
@@ -1490,6 +1494,7 @@ static ant_value_t builtin_string_charAt(ant_params_t) {
   if (is_err(str)) return str;
   
   double idx_d = nargs < 1 ? 0.0 : js_to_number(js, args[0]);
+  if (Ant_Exception_Pending(js)) return Ant_Exception_Current(js);
   if (isnan(idx_d)) idx_d = 0;
   else if (idx_d < 0) idx_d = -floor(-idx_d);
   else idx_d = floor(idx_d);
@@ -1832,24 +1837,19 @@ static ant_value_t builtin_string_fromCodePoint(ant_params_t) {
 
   size_t len = 0;
   for (int i = 0; i < nargs; i++) {
-    if (vtype(args[i]) != kTypeNumber) continue;
-    double d = Ant_Value_AsNumberUnchecked(args[i]);
+    double d = 0;
+    ant_value_t status = Ant_Value_Undefined;
+    if (vtype(args[i]) == kTypeNumber) d = Ant_Value_AsNumberUnchecked(args[i]);
+    else status = string_to_number_arg(js, args[i], &d);
     
-    if (d < 0 || d > 0x10FFFF || d != floor(d)) {
+    if (!is_err(status) && !(d >= 0 && d <= 0x10FFFF && d == floor(d)))
+      status = js_mkerr_typed(js, JS_ERR_RANGE, "Invalid code point");
+    if (is_err(status)) {
       if (needs_free) free(buf);
-      return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid code point");
+      return status;
     }
     
     uint32_t cp = (uint32_t)d;
-
-    if (nargs >= 16 && cp >= 0x10000) {
-      buf[len++] = (char)(0xF0 | (cp >> 18));
-      buf[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-      buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-      buf[len++] = (char)(0x80 | (cp & 0x3F));
-      continue;
-    }
-    
     if (cp < 0x80) {
       buf[len++] = (char)cp;
     } else if (cp < 0x800) {
@@ -1872,51 +1872,51 @@ static ant_value_t builtin_string_fromCodePoint(ant_params_t) {
   return result;
 }
 
+static ant_value_t string_raw_append(ant_t *js, string_builder_t *sb, ant_value_t value) {
+  value = js_template_to_string(js, value);
+  if (is_err(value)) return value;
+
+  ant_value_t err = Ant_Value_Undefined;
+  if (string_builder_append_value(js, sb, value, &err)) return Ant_Value_Undefined;
+  return is_err(err) ? err : js_mkerr(js, "oom");
+}
+
 static ant_value_t builtin_string_raw(ant_params_t) {
-  if (nargs < 1 || is_null(args[0]) || is_undefined(args[0])) {
+  ant_value_t cooked = nargs > 0 ? args[0] : Ant_Value_Undefined;
+  if (is_null(cooked) || is_undefined(cooked))
     return js_mkerr_typed(js, JS_ERR_TYPE, "String.raw requires a template object");
-  }
 
-  ant_value_t tmpl = args[0];
-  if (!is_object_type(tmpl)) {
-    return js_mkerr_typed(js, JS_ERR_TYPE, "String.raw requires a template object");
-  }
-
-  ant_value_t raw = js_get(js, tmpl, "raw");
-  if (is_null(raw) || is_undefined(raw) || !is_object_type(raw)) {
+  ant_value_t raw = js_getprop_fallback(js, cooked, "raw");
+  if (is_err(raw)) return raw;
+  if (is_null(raw) || is_undefined(raw))
     return js_mkerr_typed(js, JS_ERR_TYPE, "String.raw requires template.raw");
-  }
+  if (is_boxable_primitive_type(vtype(raw))) raw = js_normalize_sloppy_this(js, raw);
+  if (is_err(raw)) return raw;
 
-  ant_value_t raw_len_val = js_get(js, raw, "length");
-  double raw_len_num = js_to_number(js, raw_len_val);
-  if (!isfinite(raw_len_num) || raw_len_num <= 0) return js_mkstr(js, "", 0);
-
-  size_t literal_count = (size_t)raw_len_num;
-  if (literal_count == 0) return js_mkstr(js, "", 0);
+  size_t literal_count = 0;
+  ant_value_t status = js_getprop_fallback(js, raw, "length");
+  if (!is_err(status)) status = js_to_length_fast(js, status, &literal_count);
+  if (is_err(status)) return status;
 
   string_builder_t sb;
   char static_buf[256];
   string_builder_init(&sb, static_buf, sizeof(static_buf));
   
-  ant_value_t err = Ant_Value_Undefined;
   for (size_t i = 0; i < literal_count; i++) {
-    ant_value_t chunk = Ant_Value_Undefined;
-    if (vtype(raw) == kTypeArray) chunk = js_arr_get(js, raw, (ant_offset_t)i);
+    ant_value_t chunk;
+    if (vtype(raw) == kTypeArray) chunk = arr_get(js, raw, (ant_offset_t)i);
     else {
       char key[32];
       snprintf(key, sizeof(key), "%zu", i);
-      chunk = js_get(js, raw, key);
+      chunk = js_getprop_fallback(js, raw, key);
     }
-    
-    if (!string_builder_append_value(js, &sb, chunk, &err)) {
+
+    status = is_err(chunk) ? chunk : string_raw_append(js, &sb, chunk);
+    if (!is_err(status) && i + 1 < literal_count && i + 1 < (size_t)nargs)
+      status = string_raw_append(js, &sb, args[i + 1]);
+    if (is_err(status)) {
       string_builder_dispose(&sb);
-      return is_err(err) ? err : js_mkerr(js, "oom");
-    }
-    
-    if (i + 1 >= literal_count || (int)(i + 1) >= nargs) continue;
-    if (!string_builder_append_value(js, &sb, args[i + 1], &err)) {
-      string_builder_dispose(&sb);
-      return is_err(err) ? err : js_mkerr(js, "oom");
+      return status;
     }
   }
 

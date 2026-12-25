@@ -858,6 +858,7 @@ export function targets() {
     'test_intl_collator_segmenter.cjs',
     'test_super_property_paths.cjs',
     'test_string_prototype_receivers.cjs',
+    'test_string_raw_code_points.cjs',
     'test_string_surrogate_join.cjs',
     'test_super_property_edges.cjs',
     'test_string_surrogate_search.cjs',
