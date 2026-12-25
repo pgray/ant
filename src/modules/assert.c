@@ -415,11 +415,6 @@ static ant_value_t assertion_fail(ant_t *js, ant_value_t custom, assertion_info_
   return assertion_throw(js, assert_message(js, custom, info), generated, info);
 }
 
-static ant_value_t assertion_fail_text(ant_t *js, ant_value_t custom, const char *text, assertion_info_t info) {
-  if (vtype(custom) == kTypeUndefined || vtype(custom) == kTypeNull) return assertion_throw_text(js, text, true, info);
-  return assertion_fail(js, custom, info);
-}
-
 static inline assertion_info_t assert_compared(ant_args_t, const char *op) {
   return (assertion_info_t){
     .op = op,
@@ -1000,19 +995,27 @@ static ant_value_t assert_not_deep_strict_equal(ant_params_t) {
   return Ant_Value_Undefined;
 }
 
+static bool assert_is_regexp(ant_value_t value) {
+  ant_object_t *obj = is_object_type(value) ? js_obj_ptr(js_as_obj(value)) : NULL;
+  return obj && obj->flags.regexp_brand;
+}
+
+static ant_value_t assert_regexp_test(ant_t *js, ant_value_t regexp, ant_value_t input) {
+  ant_value_t test_fn = js_getprop_fallback(js, regexp, "test");
+  if (is_err(test_fn)) return test_fn;
+  return sv_vm_call(js->vm, js, test_fn, regexp, &input, 1, NULL, Ant_Value_Undefined);
+}
+
 static ant_value_t assert_regexp(ant_native_params_t, bool expect_match, const char *op) {
   ant_value_t input = nargs > 0 ? args[0] : Ant_Value_Undefined;
   ant_value_t regexp = nargs > 1 ? args[1] : Ant_Value_Undefined;
   ant_value_t custom = nargs > 2 ? args[2] : Ant_Value_Undefined;
   
-  ant_object_t *re = is_object_type(regexp) ? js_obj_ptr(js_as_obj(regexp)) : NULL;
-  if (!re || !re->flags.regexp_brand) return Ant_Error_CreateInvalidArgType(js, "regexp", "an instance of RegExp", regexp);
+  if (!assert_is_regexp(regexp)) return Ant_Error_CreateInvalidArgType(js, "regexp", "an instance of RegExp", regexp);
 
   bool is_string = vtype(input) == kTypeString;
   if (is_string) {
-    ant_value_t test_fn = js_getprop_fallback(js, regexp, "test");
-    if (is_err(test_fn)) return test_fn;
-    ant_value_t result = sv_vm_call(js->vm, js, test_fn, regexp, &input, 1, NULL, Ant_Value_Undefined);
+    ant_value_t result = assert_regexp_test(js, regexp, input);
     if (is_err(result)) return result;
     if (js_truthy(js, result) == expect_match) return Ant_Value_Undefined;
   }
@@ -1049,11 +1052,234 @@ static ant_value_t assert_regexp(ant_native_params_t, bool expect_match, const c
   return assertion_throw(js, eb.buf ? errbuf_take_string(js, &eb, n) : Ant_Error_CreateOutOfMemory(js), true, info);
 }
 
+static size_t assert_append_value(ant_t *js, errbuf_t *eb, size_t n, ant_value_t value) {
+  if (is_err(value)) { Ant_Exception_Clear(js); return n; }
+  size_t len = 0;
+  const char *text = js_getstr(js, value, &len);
+  return text ? errbuf_append(eb, n, text, len) : n;
+}
+
+static ant_value_t assert_wrong_class_message(ant_t *js, ant_value_t thrown, ant_value_t expected) {
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t want = js_get(js, expected, "name");
+  if (!is_err(want)) want = js_tostring_val(js, want);
+  if (is_err(want)) return want;
+  GC_ROOT_PIN(js, want);
+
+  ant_value_t message = deep_is_error(js, thrown) ? js_get(js, thrown, "message") : Ant_Value_Undefined;
+  if (is_err(message)) return message;
+  GC_ROOT_PIN(js, message);
+
+  errbuf_t eb;
+  if (!errbuf_init(&eb, 256)) return Ant_Error_CreateOutOfMemory(js);
+  size_t n = errbuf_appendf(&eb, 0, "The error is expected to be an instance of \"");
+  n = assert_append_value(js, &eb, n, want);
+  n = errbuf_appendf(&eb, n, "\". Received ");
+
+  if (!deep_is_error(js, thrown)) {
+    char stack[128];
+    js_cstr_t text = js_inspect_cstr_opts(js, thrown, stack, sizeof(stack), 0, 0);
+    n = errbuf_appendf(&eb, n, "\"%s\"", text.ptr);
+    if (text.needs_free) free((void *)text.ptr);
+    return errbuf_take_string(js, &eb, n);
+  }
+
+  ant_value_t ctor = js_get(js, thrown, "constructor");
+  ant_value_t name = is_object_type(ctor) ? js_get(js, ctor, "name") : Ant_Value_Undefined;
+  if (is_err(name) || !js_truthy(js, name)) name = js_get(js, thrown, "name");
+  if (!is_err(name)) name = js_tostring_val(js, name);
+  GC_ROOT_PIN(js, name);
+
+  if (!is_err(name) && deep_strings_equal(js, want, name))
+    n = errbuf_appendf(&eb, n, "an error with identical name but a different prototype.");
+  else {
+    n = errbuf_appendf(&eb, n, "\"");
+    n = assert_append_value(js, &eb, n, name);
+    n = errbuf_appendf(&eb, n, "\"");
+  }
+
+  if (js_truthy(js, message)) {
+    n = errbuf_appendf(&eb, n, "\n\nError message:\n\n");
+    n = assert_append_value(js, &eb, n, js_tostring_val(js, message));
+  }
+
+  Ant_Exception_Clear(js);
+  return errbuf_take_string(js, &eb, n);
+}
+
+static ant_value_t assert_validation_message(ant_t *js, ant_value_t thrown, ant_value_t expected, ant_value_t returned) {
+  errbuf_t eb;
+  char stack[128];
+  if (!errbuf_init(&eb, 256)) return Ant_Error_CreateOutOfMemory(js);
+
+  ant_value_t name = js_get(js, expected, "name");
+  size_t n = errbuf_appendf(&eb, 0, "The ");
+  if (vtype(name) == kTypeString && js_truthy(js, name)) {
+    n = errbuf_appendf(&eb, n, "\"");
+    n = assert_append_value(js, &eb, n, name);
+    n = errbuf_appendf(&eb, n, "\" ");
+  }
+
+  js_cstr_t text = js_inspect_cstr(js, returned, stack, sizeof(stack));
+  n = errbuf_appendf(&eb, n, "validation function is expected to return \"true\". Received %s", text.ptr);
+  if (text.needs_free) free((void *)text.ptr);
+
+  if (deep_is_error(js, thrown)) {
+    n = errbuf_appendf(&eb, n, "\n\nCaught error:\n\n");
+    n = assert_append_value(js, &eb, n, js_tostring_val(js, thrown));
+  }
+
+  Ant_Exception_Clear(js);
+  return errbuf_take_string(js, &eb, n);
+}
+
+// The object Node diffs when a validation object does not match: only the
+// compared keys, with a matching RegExp shown as the string it matched.
+static ant_value_t assert_comparison(ant_t *js, ant_value_t proto, ant_value_t obj, ant_value_t keys, ant_value_t actual) {
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t out = js_mkobj_with_proto(js, proto);
+  GC_ROOT_PIN(js, out);
+
+  for (ant_offset_t i = 0; i < js_arr_len(js, keys); i++) {
+    ant_value_t key = js_arr_get(js, keys, i);
+    ant_value_t present = do_in(js, key, obj);
+    if (is_err(present)) return present;
+    if (!js_truthy(js, present)) continue;
+
+    ant_value_t value = deep_get(js, obj, key);
+    if (is_err(value)) return value;
+    GC_ROOT_SCOPE(inner, js);
+    GC_ROOT_PIN(js, value);
+
+    if (is_object_type(actual) && assert_is_regexp(value)) {
+      ant_value_t text = deep_get(js, actual, key);
+      if (is_err(text)) return text;
+      GC_ROOT_PIN(js, text);
+      if (vtype(text) == kTypeString) {
+        ant_value_t matched = assert_regexp_test(js, value, text);
+        if (is_err(matched)) return matched;
+        if (js_truthy(js, matched)) value = text;
+      }
+    }
+
+    ant_value_t set = js_setprop(js, out, key, value);
+    if (is_err(set)) return set;
+  }
+
+  return out;
+}
+
+static ant_value_t assert_comparison_fail(
+  ant_t *js, ant_value_t thrown, ant_value_t expected, ant_value_t keys, ant_value_t message, const char *op
+) {
+  assertion_info_t info = { op, thrown, expected };
+  if (js_truthy(js, message)) return assertion_fail(js, message, info);
+
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t proto = Ant_Object_Create(js);
+  GC_ROOT_PIN(js, proto);
+  ant_value_t ctor = js_heavy_mkfun(js, assert_ok, Ant_Value_Undefined);
+  GC_ROOT_PIN(js, ctor);
+  js_set_function_name(js, ctor, "Comparison", 10);
+  js_set(js, proto, "constructor", ctor);
+  js_set_descriptor(js, proto, "constructor", 11, JS_DESC_W | JS_DESC_C);
+
+  ant_value_t actual_part = assert_comparison(js, proto, thrown, keys, Ant_Value_Undefined);
+  if (is_err(actual_part)) return actual_part;
+  GC_ROOT_PIN(js, actual_part);
+
+  ant_value_t expected_part = assert_comparison(js, proto, expected, keys, thrown);
+  if (is_err(expected_part)) return expected_part;
+  GC_ROOT_PIN(js, expected_part);
+
+  ant_value_t text = assert_message(js, Ant_Value_Undefined, (assertion_info_t){ "deepStrictEqual", actual_part, expected_part });
+  return assertion_throw(js, text, true, info);
+}
+
+static ant_value_t assert_matches_object(
+  ant_t *js, ant_value_t thrown, ant_value_t expected, ant_value_t message, const char *op
+) {
+  if (!assert_is_object_value(thrown)) {
+    assertion_info_t info = { "deepStrictEqual", thrown, expected };
+    if (assert_is_error_instance(js, message)) return js_throw(js, message);
+    ant_value_t text = assert_message(js, message, info);
+    info.op = op;
+    return assertion_throw(js, text, is_undefined(message) || vtype(message) == kTypeNull, info);
+  }
+
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t keys = js_own_property_keys(js, expected, false, true);
+  if (is_err(keys)) return keys;
+  GC_ROOT_PIN(js, keys);
+
+  if (assert_is_error_instance(js, expected)) {
+    js_arr_push(js, keys, js_mkstr(js, "name", 4));
+    js_arr_push(js, keys, js_mkstr(js, "message", 7));
+  } else if (js_arr_len(js, keys) == 0) {
+    char inspected[160], text[256];
+    js_cstr_t received = js_inspect_cstr(js, expected, inspected, sizeof(inspected));
+    snprintf(text, sizeof(text), "The argument 'error' may not be an empty object. Received %s", received.ptr);
+    if (received.needs_free) free((void *)received.ptr);
+    return js_mkerr_code(js, JS_ERR_TYPE, "ERR_INVALID_ARG_VALUE", text);
+  }
+
+  for (ant_offset_t i = 0; i < js_arr_len(js, keys); i++) {
+    GC_ROOT_SCOPE(inner, js);
+    ant_value_t key = js_arr_get(js, keys, i);
+    ant_value_t actual = deep_get(js, thrown, key);
+    if (is_err(actual)) return actual;
+    GC_ROOT_PIN(js, actual);
+    ant_value_t want = deep_get(js, expected, key);
+    if (is_err(want)) return want;
+    GC_ROOT_PIN(js, want);
+
+    if (vtype(actual) == kTypeString && assert_is_regexp(want)) {
+      ant_value_t matched = assert_regexp_test(js, want, actual);
+      if (is_err(matched)) return matched;
+      if (js_truthy(js, matched)) continue;
+    }
+
+    ant_value_t present = do_in(js, key, thrown);
+    if (is_err(present)) return present;
+    if (!js_truthy(js, present) || !js_deep_equal(js, actual, want, true))
+      return assert_comparison_fail(js, thrown, expected, keys, message, op);
+  }
+
+  return Ant_Value_Undefined;
+}
+
+typedef enum {
+  ASSERT_CLASS_NO,
+  ASSERT_CLASS_YES,
+  ASSERT_CLASS_VALIDATE,
+} assert_class_t;
+
+static ant_value_t assert_match_class(ant_t *js, ant_value_t thrown, ant_value_t expected, assert_class_t *out) {
+  *out = ASSERT_CLASS_NO;
+  ant_value_t prototype = js_get(js, expected, "prototype");
+  if (is_err(prototype)) return prototype;
+
+  if (!is_undefined(prototype)) {
+    ant_value_t matches = do_instanceof(js, thrown, expected);
+    if (is_err(matches)) return matches;
+    if (js_truthy(js, matches)) *out = ASSERT_CLASS_YES;
+  }
+
+  if (*out == ASSERT_CLASS_NO && !js_is_prototype_of(js, js->primordial_values[ANT_PRIMORDIAL_Error], expected))
+    *out = ASSERT_CLASS_VALIDATE;
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t assert_call_validator(ant_t *js, ant_value_t validator, ant_value_t thrown) {
+  ant_value_t receiver = Ant_Object_Create(js);
+  if (is_err(receiver)) return receiver;
+  return sv_vm_call(js->vm, js, validator, receiver, &thrown, 1, NULL, Ant_Value_Undefined);
+}
+
 static ant_value_t assert_exception_matches(
   ant_t *js, ant_value_t thrown, ant_value_t expected, ant_value_t message, const char *op
 ) {
-  ant_object_t *re = is_object_type(expected) ? js_obj_ptr(js_as_obj(expected)) : NULL;
-  if (re && re->flags.regexp_brand) {
+  if (assert_is_regexp(expected)) {
     GC_ROOT_SAVE(mark, js);
     ant_value_t match_args[3] = { coerce_to_str(js, thrown), expected, message };
     GC_ROOT_PIN(js, match_args[0]);
@@ -1062,35 +1288,23 @@ static ant_value_t assert_exception_matches(
     return result;
   }
 
-  if (!is_callable(expected)) return Ant_Value_Undefined;
-  ant_value_t prototype = js_get(js, expected, "prototype");
-  if (is_err(prototype)) return prototype;
-  
-  if (!is_undefined(prototype)) {
-    ant_value_t matches = do_instanceof(js, thrown, expected);
-    if (is_err(matches)) return matches;
-    if (js_truthy(js, matches)) return Ant_Value_Undefined;
+  if (!is_callable(expected)) return assert_matches_object(js, thrown, expected, message, op);
+
+  assert_class_t match;
+  ant_value_t result = assert_match_class(js, thrown, expected, &match);
+  if (is_err(result) || match == ASSERT_CLASS_YES) return result;
+
+  ant_value_t returned = Ant_Value_Undefined;
+  if (match == ASSERT_CLASS_VALIDATE) {
+    returned = assert_call_validator(js, expected, thrown);
+    if (is_err(returned) || returned == Ant_Value_True) return is_err(returned) ? returned : Ant_Value_Undefined;
   }
 
-  ant_value_t error_ctor = js->primordial_values[ANT_PRIMORDIAL_Error];
-  if (js_is_prototype_of(js, error_ctor, expected))
-    return assertion_fail_text(
-      js, message, "The error is expected to be an instance of the specified constructor",
-      (assertion_info_t){ op, thrown, expected }
-    );
-
-  ant_value_t receiver = Ant_Object_CreateBare(js);
-  if (is_err(receiver)) return receiver;
-  ant_value_t valid = sv_vm_call(js->vm, js, expected, receiver, &thrown, 1, NULL, Ant_Value_Undefined);
-  
-  if (is_err(valid)) return valid;
-  if (valid != Ant_Value_True)
-    return assertion_fail_text(
-      js, message, "The validation function is expected to return true",
-      (assertion_info_t){ op, thrown, expected }
-    );
-  
-  return Ant_Value_Undefined;
+  assertion_info_t info = { op, thrown, expected };
+  if (js_truthy(js, message)) return assertion_fail(js, message, info);
+  return assertion_throw(js, match == ASSERT_CLASS_VALIDATE
+    ? assert_validation_message(js, thrown, expected, returned)
+    : assert_wrong_class_message(js, thrown, expected), true, info);
 }
 
 static ant_value_t assert_missing_exception(
@@ -1098,155 +1312,248 @@ static ant_value_t assert_missing_exception(
 ) {
   if (assert_is_error_instance(js, message)) return js_throw(js, message);
 
-  char kind[160] = "";
-  ant_value_t name = is_callable(expected) ? js_get(js, expected, "name") : Ant_Value_Undefined;
-  if (vtype(name) == kTypeString) snprintf(kind, sizeof(kind), " (%s)", js_getstr(js, name, NULL));
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t name = is_object_type(expected) ? js_get(js, expected, "name") : Ant_Value_Undefined;
+  if (is_err(name)) return name;
+  ant_value_t kind = js_truthy(js, name) ? js_tostring_val(js, name) : Ant_Value_Undefined;
+  if (is_err(kind)) return kind;
+  GC_ROOT_PIN(js, kind);
+  ant_value_t why = js_truthy(js, message) ? js_tostring_val(js, message) : Ant_Value_Undefined;
+  if (is_err(why)) return why;
+  GC_ROOT_PIN(js, why);
 
+  errbuf_t eb;
+  if (!errbuf_init(&eb, 128)) return Ant_Error_CreateOutOfMemory(js);
+  size_t n = errbuf_appendf(&eb, 0, "Missing expected %s", what);
+  if (!is_undefined(kind)) {
+    n = errbuf_appendf(&eb, n, " (");
+    n = assert_append_value(js, &eb, n, kind);
+    n = errbuf_appendf(&eb, n, ")");
+  }
+  n = errbuf_appendf(&eb, n, is_undefined(why) ? "." : ": ");
+  if (!is_undefined(why)) n = assert_append_value(js, &eb, n, why);
+
+  return assertion_throw(js, errbuf_take_string(js, &eb, n), false, (assertion_info_t){ op, Ant_Value_Undefined, expected });
+}
+
+typedef struct {
+  ant_value_t actual;
+  ant_value_t expected;
+  ant_value_t message;
+  bool failed;
+  bool has_message;
+} assert_outcome_t;
+
+static ant_value_t assert_ambiguous_message(ant_t *js, ant_value_t text, bool is_message) {
   char buf[512];
-  if (vtype(message) == kTypeString) snprintf(buf, sizeof(buf), "Missing expected %s%s: %s", what, kind, js_getstr(js, message, NULL));
-  else snprintf(buf, sizeof(buf), "Missing expected %s%s.", what, kind);
+  snprintf(
+    buf, sizeof(buf), "The \"error/message\" argument is ambiguous. The error %s\"%.*s\" is identical to the message.",
+    is_message ? "message " : "", 400, js_getstr(js, text, NULL)
+  );
+  return js_mkerr_code(js, JS_ERR_TYPE, "ERR_AMBIGUOUS_ARGUMENT", buf);
+}
 
-  return assertion_throw_text(js, buf, false, (assertion_info_t){ op, Ant_Value_Undefined, expected });
+static ant_value_t assert_expects_error(ant_t *js, assert_outcome_t *o, const char *what, const char *op) {
+  static const char *const kinds = "of type function or an instance of Error, RegExp, or Object";
+
+  if (vtype(o->expected) == kTypeString) {
+    if (o->has_message) return Ant_Error_CreateInvalidArgType(js, "error", kinds, o->expected);
+    bool is_object = assert_is_object_value(o->actual);
+    ant_value_t text = is_object ? js_get(js, o->actual, "message") : o->actual;
+    if (is_err(text)) return text;
+    if (o->failed && vtype(text) == kTypeString && deep_strings_equal(js, text, o->expected))
+      return assert_ambiguous_message(js, text, is_object);
+    o->message = o->expected;
+    o->expected = Ant_Value_Undefined;
+  } else if (!is_undefined(o->expected) && vtype(o->expected) != kTypeNull && !is_object_type(o->expected))
+    return Ant_Error_CreateInvalidArgType(js, "error", kinds, o->expected);
+
+  if (!o->failed) return assert_missing_exception(js, o->expected, o->message, what, op);
+  if (!is_object_type(o->expected)) return Ant_Value_Undefined;
+  return assert_exception_matches(js, o->actual, o->expected, o->message, op);
+}
+
+static ant_value_t assert_has_matching_error(ant_t *js, ant_value_t thrown, ant_value_t expected, bool *out) {
+  if (assert_is_regexp(expected)) {
+    ant_value_t text = coerce_to_str(js, thrown);
+    if (is_err(text)) return text;
+    GC_ROOT_SCOPE(mark, js);
+    GC_ROOT_PIN(js, text);
+    ant_value_t matched = assert_regexp_test(js, expected, text);
+    *out = !is_err(matched) && js_truthy(js, matched);
+    return matched;
+  }
+
+  if (!is_callable(expected))
+    return Ant_Error_CreateInvalidArgType(js, "expected", "of type function or an instance of RegExp", expected);
+
+  assert_class_t match;
+  ant_value_t result = assert_match_class(js, thrown, expected, &match);
+  if (!is_err(result) && match == ASSERT_CLASS_VALIDATE) {
+    result = assert_call_validator(js, expected, thrown);
+    *out = result == Ant_Value_True;
+  } else *out = match == ASSERT_CLASS_YES;
+  return result;
+}
+
+static ant_value_t assert_expects_no_error(ant_t *js, assert_outcome_t *o, const char *what, const char *op) {
+  if (!o->failed) return Ant_Value_Undefined;
+  if (vtype(o->expected) == kTypeString) {
+    o->message = o->expected;
+    o->expected = Ant_Value_Undefined;
+  }
+
+  if (js_truthy(js, o->expected)) {
+    bool matched = false;
+    ant_value_t result = assert_has_matching_error(js, o->actual, o->expected, &matched);
+    if (is_err(result)) return result;
+    if (!matched) return js_throw(js, o->actual);
+  }
+  if (assert_is_error_instance(js, o->message)) return js_throw(js, o->message);
+
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t text = is_object_type(o->actual) ? js_get(js, o->actual, "message") : Ant_Value_Undefined;
+  if (!is_err(text)) text = js_tostring_val(js, text);
+  if (is_err(text)) return text;
+  GC_ROOT_PIN(js, text);
+  ant_value_t why = js_truthy(js, o->message) ? js_tostring_val(js, o->message) : Ant_Value_Undefined;
+  if (is_err(why)) return why;
+  GC_ROOT_PIN(js, why);
+
+  errbuf_t eb;
+  if (!errbuf_init(&eb, 128)) return Ant_Error_CreateOutOfMemory(js);
+  size_t n = errbuf_appendf(&eb, 0, "Got unwanted %s%s", what, is_undefined(why) ? "." : ": ");
+  if (!is_undefined(why)) n = assert_append_value(js, &eb, n, why);
+  n = errbuf_appendf(&eb, n, "\nActual message: \"");
+  n = assert_append_value(js, &eb, n, text);
+  n = errbuf_appendf(&eb, n, "\"");
+  return assertion_throw(js, errbuf_take_string(js, &eb, n), false, (assertion_info_t){ op, o->actual, o->expected });
+}
+
+static ant_value_t assert_sync_outcome(ant_native_params_t, bool expect_error, const char *op) {
+  if (nargs < 1 || !is_callable(args[0]))
+    return Ant_Error_CreateInvalidArgType(js, "fn", "of type function", nargs < 1 ? Ant_Value_Undefined : args[0]);
+
+  GC_ROOT_SCOPE(mark, js);
+  assert_outcome_t outcome = {
+    .actual = Ant_Value_Undefined,
+    .expected = nargs >= 2 ? args[1] : Ant_Value_Undefined,
+    .message = nargs >= 3 ? args[2] : Ant_Value_Undefined,
+    .has_message = nargs >= 3,
+  };
+  GC_ROOT_PIN(js, outcome.actual);
+  GC_ROOT_PIN(js, outcome.expected);
+  GC_ROOT_PIN(js, outcome.message);
+
+  ant_value_t result = sv_vm_call(js->vm, js, args[0], Ant_Value_Undefined, NULL, 0, NULL, Ant_Value_Undefined);
+  outcome.failed = is_err(result);
+  if (outcome.failed) outcome.actual = js_take_thrown(js, result);
+
+  return expect_error
+    ? assert_expects_error(js, &outcome, "exception", op)
+    : assert_expects_no_error(js, &outcome, "exception", op);
 }
 
 static ant_value_t assert_throws(ant_params_t) {
-  if (nargs < 1 || !is_callable(args[0]))
-    return js_mkerr(js, "assert.throws: first argument must be a function");
-
-  GC_ROOT_SCOPE(mark, js);
-  ant_value_t fn = args[0];
-  ant_value_t expected = nargs >= 2 ? args[1] : Ant_Value_Undefined;
-  ant_value_t message = nargs >= 3 ? args[2] : Ant_Value_Undefined;
-  ant_value_t thrown = Ant_Value_Undefined;
-  if (vtype(expected) == kTypeString && nargs < 3) {
-    message = expected;
-    expected = Ant_Value_Undefined;
-  }
-  
-  GC_ROOT_PIN(js, fn);
-  GC_ROOT_PIN(js, expected);
-  GC_ROOT_PIN(js, message);
-  GC_ROOT_PIN(js, thrown);
-
-  ant_value_t result = sv_vm_call(js->vm, js, fn, Ant_Value_Undefined, NULL, 0, NULL, Ant_Value_Undefined);
-  if (!is_err(result)) result = assert_missing_exception(js, expected, message, "exception", "throws");
-  else {
-    thrown = js_take_thrown(js, result);
-    result = assert_exception_matches(js, thrown, expected, message, "throws");
-  }
-  
-  return result;
+  return assert_sync_outcome(js, args, nargs, true, "throws");
 }
 
 static ant_value_t assert_does_not_throw(ant_params_t) {
-  if (nargs < 1 || vtype(args[0]) != kTypeFunction)
-    return js_mkerr(js, "assert.doesNotThrow: first argument must be a function");
-
-  ant_value_t result = sv_vm_call(js->vm, js, args[0], Ant_Value_Undefined, NULL, 0, NULL, Ant_Value_Undefined);
-  if (!is_err(result)) return Ant_Value_Undefined;
-
-  GC_ROOT_SCOPE(mark, js);
-  ant_value_t thrown = js_take_thrown(js, result);
-  
-  GC_ROOT_PIN(js, thrown);
-  ant_value_t msg = is_object_type(thrown) ? js_get(js, thrown, "message") : Ant_Value_Undefined;
-  
-  if (is_err(msg)) return msg;
-  
-  ant_value_t user_msg = nargs >= 3 ? args[2] : nargs >= 2 && vtype(args[1]) == kTypeString ? args[1] : Ant_Value_Undefined;
-  char head[256] = "Got unwanted exception.";
-  if (vtype(user_msg) == kTypeString) snprintf(head, sizeof(head), "Got unwanted exception: %s", js_getstr(js, user_msg, NULL));
-
-  char buf[512];
-  snprintf(
-    buf, sizeof(buf), "%s\nActual message: \"%s\"", head,
-    vtype(msg) == kTypeString ? js_getstr(js, msg, NULL) : js_str(js, thrown)
-  );
-  
-  result = assertion_throw_text(js, buf, false, (assertion_info_t){ "doesNotThrow", thrown, Ant_Value_Undefined });
-  return result;
+  return assert_sync_outcome(js, args, nargs, false, "doesNotThrow");
 }
 
-static ant_value_t assert_rejection_settle(
-  ant_t *js, ant_value_t promise, ant_value_t result, ant_value_t value,
-  ant_value_t expected, ant_value_t message, bool expect_rejection
-) {
-  bool rejected = promise_was_rejected(result);
-  if (rejected) promise_mark_handled(result);
+static ant_value_t assert_rejection_on_settled(ant_params_t) {
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t state = js_func_data(call_func);
+  ant_value_t promise = js_get(js, state, "promise");
+  ant_value_t source = js_get(js, state, "result");
 
-  if (expect_rejection) {
-    ant_value_t check = rejected
-      ? assert_exception_matches(js, value, expected, message, "rejects")
-      : assert_missing_exception(js, expected, message, "rejection", "rejects");
-    if (is_err(check)) js_reject_promise(js, promise, check);
-    else js_resolve_promise(js, promise, Ant_Value_Undefined);
-  } else if (!rejected) js_resolve_promise(js, promise, Ant_Value_Undefined);
-  else js_reject_promise(js, promise, Ant_Error_Create(js, JS_ERR_TYPE, "Got unwanted rejection"));
+  assert_outcome_t outcome = {
+    .actual = nargs > 0 ? args[0] : Ant_Value_Undefined,
+    .expected = js_get(js, state, "expected"),
+    .message = js_get(js, state, "message"),
+    .has_message = js_truthy(js, js_get(js, state, "has_message")),
+    .failed = promise_was_rejected(source),
+  };
+  GC_ROOT_PIN(js, promise);
+  GC_ROOT_PIN(js, outcome.actual);
+  GC_ROOT_PIN(js, outcome.expected);
+  GC_ROOT_PIN(js, outcome.message);
+
+  if (outcome.failed) promise_mark_handled(source);
+  else outcome.actual = Ant_Value_Undefined;
+
+  ant_value_t check = js_truthy(js, js_get(js, state, "expect_rejection"))
+    ? assert_expects_error(js, &outcome, "rejection", "rejects")
+    : assert_expects_no_error(js, &outcome, "rejection", "doesNotReject");
+
+  if (is_err(check)) js_reject_promise(js, promise, check);
+  else js_resolve_promise(js, promise, Ant_Value_Undefined);
 
   return Ant_Value_Undefined;
 }
 
-static ant_value_t assert_rejection_on_settled(ant_params_t) {
-  ant_value_t state = js_func_data(call_func);
-  return assert_rejection_settle(
-    js, js_get(js, state, "promise"), js_get(js, state, "result"), nargs > 0 ? args[0] : Ant_Value_Undefined,
-    js_get(js, state, "expected"), js_get(js, state, "message"),
-    js_truthy(js, js_get(js, state, "expect_rejection"))
+// A native promise, or an object with callable `then` and `catch` adopted as one.
+static ant_value_t assert_awaited_promise(ant_t *js, ant_value_t source, bool returned) {
+  if (is_err(source) || vtype(source) == kTypePromise) return source;
+
+  if (assert_is_object_value(source)) {
+    GC_ROOT_SCOPE(mark, js);
+    GC_ROOT_PIN(js, source);
+    ant_value_t then = js_get(js, source, "then");
+    if (is_err(then)) return then;
+    ant_value_t catch_fn = is_callable(then) ? js_get(js, source, "catch") : Ant_Value_Undefined;
+    if (is_err(catch_fn)) return catch_fn;
+    if (is_callable(catch_fn)) return js_promise_assimilate_awaitable(js, source);
+  }
+
+  if (!returned)
+    return Ant_Error_CreateInvalidArgType(js, "promiseFn", "of type function or an instance of Promise", source);
+
+  char got[160], text[256];
+  js_describe_received(js, source, got, sizeof(got));
+  snprintf(
+    text, sizeof(text), "Expected instance of Promise to be returned from the \"promiseFn\" function but got %s.",
+    got + strlen("Received ")
   );
+  return js_mkerr_code(js, JS_ERR_TYPE, "ERR_INVALID_RETURN_VALUE", text);
 }
 
 static ant_value_t assert_rejection(ant_native_params_t, bool expect_rejection) {
-  const char *method = expect_rejection ? "rejects" : "doesNotReject";
-  if (nargs < 1) return js_mkerr(js, "assert.%s: first argument required", method);
-
   GC_ROOT_SCOPE(mark, js);
-  ant_value_t expected = nargs >= 2 ? args[1] : Ant_Value_Undefined;
-  ant_value_t message = nargs >= 3 ? args[2] : Ant_Value_Undefined;
-  
-  if (vtype(expected) == kTypeString && nargs < 3) {
-    message = expected;
-    expected = Ant_Value_Undefined;
-  }
-  
-  GC_ROOT_PIN(js, expected);
-  GC_ROOT_PIN(js, message);
+  ant_value_t source = nargs >= 1 ? args[0] : Ant_Value_Undefined;
+  bool call = is_callable(source);
 
   ant_value_t promise = js_mkpromise(js);
   GC_ROOT_PIN(js, promise);
-  
-  ant_value_t result = vtype(args[0]) == kTypeFunction
-    ? sv_vm_call(js->vm, js, args[0], Ant_Value_Undefined, NULL, 0, NULL, Ant_Value_Undefined)
-    : args[0];
-  
+
+  ant_value_t result = call
+    ? sv_vm_call(js->vm, js, source, Ant_Value_Undefined, NULL, 0, NULL, Ant_Value_Undefined)
+    : source;
   GC_ROOT_PIN(js, result);
-  if (!is_err(result) && vtype(result) != kTypePromise && is_object_type(result)) {
-    ant_value_t then = js_get(js, result, "then");
-    ant_value_t catch_fn = is_err(then) ? then : js_get(js, result, "catch");
-    
-    if (is_err(catch_fn)) result = catch_fn;
-    else if (is_callable(then) && is_callable(catch_fn)) result = js_promise_assimilate_awaitable(js, result);
-  }
-  
+
+  result = assert_awaited_promise(js, result, call);
   if (is_err(result)) {
     js_reject_promise(js, promise, result);
-  } else if (vtype(result) == kTypePromise) {
-    ant_value_t state = Ant_Object_CreateBare(js);
-    GC_ROOT_PIN(js, state);
-    
-    js_set(js, state, "promise", promise);
-    js_set(js, state, "result", result);
-    js_set(js, state, "expected", expected);
-    js_set(js, state, "message", message);
-    js_set(js, state, "expect_rejection", Ant_Value_FromBool(expect_rejection));
-    
-    ant_value_t on_settled = js_heavy_mkfun(js, assert_rejection_on_settled, state);
-    GC_ROOT_PIN(js, on_settled);
-    
-    ant_value_t continuation = js_promise_then(js, result, on_settled, on_settled);
-    if (is_err(continuation))
-      js_reject_promise(js, promise, continuation);
-    else promise_mark_handled(continuation);
-  } else assert_rejection_settle(js, promise, result, result, expected, message, expect_rejection);
+    return promise;
+  }
+
+  ant_value_t state = Ant_Object_CreateBare(js);
+  GC_ROOT_PIN(js, state);
+
+  js_set(js, state, "promise", promise);
+  js_set(js, state, "result", result);
+  js_set(js, state, "expected", nargs >= 2 ? args[1] : Ant_Value_Undefined);
+  js_set(js, state, "message", nargs >= 3 ? args[2] : Ant_Value_Undefined);
+  js_set(js, state, "has_message", Ant_Value_FromBool(nargs >= 3));
+  js_set(js, state, "expect_rejection", Ant_Value_FromBool(expect_rejection));
+
+  ant_value_t on_settled = js_heavy_mkfun(js, assert_rejection_on_settled, state);
+  GC_ROOT_PIN(js, on_settled);
+
+  ant_value_t continuation = js_promise_then(js, result, on_settled, on_settled);
+  if (is_err(continuation)) js_reject_promise(js, promise, continuation);
+  else promise_mark_handled(continuation);
 
   return promise;
 }

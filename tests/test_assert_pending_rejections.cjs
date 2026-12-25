@@ -15,8 +15,8 @@ function checkOutcome(method, rejected, outcome, label) {
   const expectRejection = method === 'rejects';
   assert.strictEqual(outcome.rejected, rejected !== expectRejection, label);
   if (outcome.rejected) {
-    assert.strictEqual(outcome.value.message,
-      expectRejection ? 'Missing expected rejection.' : 'Got unwanted rejection', label);
+    assert.match(outcome.value.message,
+      expectRejection ? /^Missing expected rejection\.$/ : /^Got unwanted rejection\.\nActual message: "/, label);
   } else {
     assert.strictEqual(outcome.value, undefined, label);
   }
