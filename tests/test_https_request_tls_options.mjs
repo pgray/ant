@@ -116,6 +116,29 @@ for (const where of ['request', 'agent', 'upgrade']) {
   assert.strictEqual((await request({ agent })).text, 'GET /x ');
 }
 
+{
+  const server6 = https.createServer({ key: fixture('server-key.pem'), cert: fixture('server-cert.pem') }, (req, res) => res.end('ok'));
+  const listening = await new Promise(resolve => {
+    server6.on('error', () => resolve(false));
+    try {
+      server6.listen(0, '::1', () => resolve(true));
+    } catch {
+      resolve(false);
+    }
+  });
+  if (listening) {
+    const hosts = [];
+    const checkServerIdentity = (host, cert) => {
+      hosts.push(host);
+      return tls.checkServerIdentity(host, cert);
+    };
+    const result = await request({ host: '::1', port: server6.address().port, ca, checkServerIdentity });
+    assert.strictEqual(result.text, 'ok');
+    assert.deepStrictEqual(hosts, ['::1'], 'an IPv6 address has no brackets');
+    server6.close();
+  } else console.log('no IPv6 here, skipped its case');
+}
+
 server.close();
 clearTimeout(watchdog);
 console.log('ok');

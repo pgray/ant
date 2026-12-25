@@ -1120,6 +1120,15 @@ static bool fetch_http_verify_peer(struct tlsuv_engine_s *engine, void *user_dat
   ant_value_t servername = js_get(js, req->tls_options, "servername");
   const char *hostname = vtype(servername) == kTypeString ? js_getstr(js, servername, NULL) : request->url.hostname;
 
+  // a URL keeps the brackets of an IPv6 address, certificates and callbacks do not have them
+  char address[INET6_ADDRSTRLEN];
+  size_t len = strlen(hostname);
+  if (hostname[0] == '[' && len > 2 && len - 2 < sizeof(address)) {
+    memcpy(address, hostname + 1, len - 2);
+    address[len - 2] = '\0';
+    hostname = address;
+  }
+
   ant_value_t error = Ant_TlsPeer_Verify(js, engine, hostname, js_get(js, req->tls_options, "checkServerIdentity"));
   if (vtype(error) == kTypeUndefined || js_get(js, req->tls_options, "rejectUnauthorized") == Ant_Value_False) return true;
 
