@@ -245,6 +245,16 @@ const interop = {
     });
     assert.deepStrictEqual(result, ['cjs', 'cjs', 'cjs', 'json', true, 'cjs']);
   },
+
+  async 'import() keeps the error of a CommonJS module, require() runs it again'() {
+    const file = path.join(root, 'throws.cjs');
+    fs.writeFileSync(file, `globalThis.throwRuns = (globalThis.throwRuns ?? 0) + 1; throw new Error('run ' + throwRuns);`);
+    const first = await import(pathToFileURL(file).href).catch(error => error);
+    assert.strictEqual(await import(pathToFileURL(file).href).catch(error => error), first);
+    assert.strictEqual(globalThis.throwRuns, 1);
+    assert.throws(() => require(file), error => error !== first);
+    assert.strictEqual(globalThis.throwRuns, 2);
+  },
 };
 
 const antOnly = {

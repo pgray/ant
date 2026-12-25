@@ -60,6 +60,11 @@ enum {
   EX_NAMESPACE = 1 << 5,
 };
 
+enum {
+  IMPORT_SOURCE = 1 << 0,
+  IMPORT_DEFER  = 1 << 1,
+};
+
 typedef struct {
   sv_ast_t **items;
   int count;

@@ -97,6 +97,27 @@ static inline void import_decl_add_binding(
   sv_ast_list_push(p->js, ast_args_mut(decl), spec);
 }
 
+// `source` and `defer` are also ordinary binding names, so only what follows tells a phase apart.
+static uint8_t parse_import_phase(sv_parser_t *p) {
+  if (p->lx.st.tok != TOK_IDENTIFIER) return 0;
+  bool defer = tok_is(p, "defer", 5);
+  if (!defer && !tok_is(p, "source", 6)) return 0;
+
+  uint8_t next = sv_lexer_lookahead(&p->lx);
+  if (next == TOK_FROM && !defer) {
+    sv_lexer_state_t saved = p->lx.st;
+    p->lx.st.consumed = 1;
+    sv_lexer_next(&p->lx);
+    next = sv_lexer_lookahead(&p->lx) == TOK_FROM ? TOK_IDENTIFIER : TOK_ERR;
+    p->lx.st = saved;
+  }
+
+  if (defer ? next != TOK_MUL : next < TOK_IDENTIFIER || next >= TOK_IDENT_LIKE_END) return 0;
+  p->lx.st.consumed = 1;
+  sv_lexer_next(&p->lx);
+  return defer ? IMPORT_DEFER : IMPORT_SOURCE;
+}
+
 sv_ast_t *parse_import_stmt(sv_parser_t *p) {
   static const char default_name[] = "default";
   sv_ast_t *decl = mk(N_IMPORT_DECL);
@@ -115,18 +136,21 @@ sv_ast_t *parse_import_stmt(sv_parser_t *p) {
   bool saw_clause = false;
 
   sv_lexer_next(&p->lx);
+  decl->flags |= parse_import_phase(p);
   if (p->lx.st.tok != TOK_MUL && p->lx.st.tok != TOK_LBRACE) {
     if (!import_binding_here(p)) return skip_import_stmt(p);
     saw_clause = true;
     uint32_t local_len = 0;
     const char *local_name = tok_ident_str(p, &local_len);
+    bool source = decl->flags & IMPORT_SOURCE;
     import_decl_add_binding(
       p, decl,
-      default_name, (uint32_t)(sizeof(default_name) - 1),
+      source ? NULL : default_name, (uint32_t)(sizeof(default_name) - 1),
       local_name, local_len,
-      IMPORT_BIND_DEFAULT
+      source ? IMPORT_BIND_DEFAULT | IMPORT_BIND_NAMESPACE : IMPORT_BIND_DEFAULT
     );
     p->lx.st.consumed = 1;
+    if (source) goto parse_from;
     if (sv_lexer_next(&p->lx) == TOK_COMMA) p->lx.st.consumed = 1;
     else goto parse_from;
   }

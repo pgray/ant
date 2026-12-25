@@ -481,12 +481,12 @@ __attribute__((noinline)) bool js_is_namespace_object(ant_value_t obj) {
   return js_check_brand(obj, BRAND_MODULE_NAMESPACE);
 }
 
-static ant_value_t esm_make_namespace_object(ant_t *js) {
+ant_value_t esm_make_namespace_object(ant_t *js, const char *name) {
   ant_value_t ns = Ant_Object_CreateBare(js);
   GC_ROOT_SCOPE(root_mark, js);
   GC_ROOT_PIN(js, ns);
 
-  ant_value_t tag = js_mkstr(js, "Module", 6);
+  ant_value_t tag = js_mkstr(js, name, strlen(name));
   GC_ROOT_PIN(js, tag);
   
   ant_value_t tag_sym = js->sym.toStringTag_sym;
@@ -515,7 +515,7 @@ static ant_value_t esm_require_esm_exports(ant_t *js, ant_value_t ns) {
   
   GC_ROOT_SCOPE(mark, js);
   GC_ROOT_PIN(js, ns);
-  ant_value_t wrapper = esm_make_namespace_object(js);
+  ant_value_t wrapper = esm_make_namespace_object(js, "Module");
   
   GC_ROOT_PIN(js, wrapper);
   js_set_proto_init(wrapper, Ant_Value_Null);
@@ -607,7 +607,7 @@ ant_value_t esm_value_namespace(ant_t *js, ant_value_t value, ant_value_t defaul
   GC_ROOT_PIN(js, value);
   GC_ROOT_PIN(js, default_value);
 
-  ant_value_t ns = esm_make_namespace_object(js);
+  ant_value_t ns = esm_make_namespace_object(js, "Module");
   GC_ROOT_PIN(js, ns);
 
   if (is_object_type(value)) {
@@ -1609,6 +1609,7 @@ static esm_module_t *esm_allocate_module(const char *path, const char *resolved_
     .cache_key = cache_key,
     .resolved_path = strdup(resolved_path),
     .namespace_obj = Ant_Value_Undefined,
+    .deferred_ns = Ant_Value_Undefined,
     .default_export = Ant_Value_Undefined,
     .module_ctx = Ant_Value_Undefined,
     .error = Ant_Value_Undefined,
@@ -1704,7 +1705,7 @@ static void esm_retire_module(ant_esm_state_t *state, esm_module_t *module) {
   module->record = NULL;
   module->status = ESM_MODULE_LOADED;
   module->failed = false;
-  module->namespace_obj = module->default_export = module->module_ctx = module->error = module->promise = Ant_Value_Undefined;
+  module->namespace_obj = module->default_export = module->module_ctx = module->error = module->promise = module->deferred_ns = Ant_Value_Undefined;
 }
 
 void js_esm_cleanup_module_cache(ant_t *js) {
@@ -1914,7 +1915,7 @@ static ant_value_t esm_adopt_source(ant_t *js, esm_module_t *mod, char *code, si
   sv_ast_t *program = NULL;
   ant_value_t result = esm_parse_module(js, mod, code, len, &program);
 
-  if (!is_err(result) && !is_object_type(mod->namespace_obj)) mod->namespace_obj = esm_make_namespace_object(js);
+  if (!is_err(result) && !is_object_type(mod->namespace_obj)) mod->namespace_obj = esm_make_namespace_object(js, "Module");
   if (!is_err(result) && program) result = esm_create_record(js, mod, program, code, len);
   parse_arena_rewind(js, mark);
 
@@ -2323,7 +2324,7 @@ static ant_value_t esm_load_source(ant_t *js, esm_module_t *mod, ant_value_t req
     case ESM_MODULE_KIND_IMAGE:
       return esm_complete_value_module(js, mod, esm_load_value_module(js, mod, require_module), require_module);
     case ESM_MODULE_KIND_NATIVE:
-      mod->namespace_obj = esm_make_namespace_object(js);
+      mod->namespace_obj = esm_make_namespace_object(js, "Module");
       return esm_prepare_module_ctx(js, mod);
     case ESM_MODULE_KIND_ASSET:
       return js_mkerr(js, "Bundle asset is not a module: %s", mod->resolved_path);
@@ -2343,6 +2344,18 @@ static ant_value_t esm_load_source(ant_t *js, esm_module_t *mod, ant_value_t req
 
 static ant_value_t esm_load_graph(ant_t *js, esm_loading_t *loading, esm_module_t *mod, ant_value_t require_module);
 
+// Classic scripts compile when they run, which for a deferred one is too late to report a syntax error.
+static ant_value_t esm_check_deferred_source(ant_t *js, const esm_module_t *mod) {
+  if (!mod->source) return Ant_Value_Undefined;
+  const char *previous = js->filename;
+  js_set_filename(js, mod->resolved_path);
+  code_arena_mark_t mark = parse_arena_mark(js);
+  bool parsed = sv_parse_function_body(js, mod->source, (ant_offset_t)mod->source_len, false);
+  parse_arena_rewind(js, mark);
+  js_set_filename(js, previous);
+  return parsed ? Ant_Value_Undefined : esm_compile_error(js);
+}
+
 static ant_value_t esm_load_requests(ant_t *js, esm_loading_t *loading, esm_module_t *mod) {
   esm_record_t *record = mod->record;
   bool prepared = false;
@@ -2358,9 +2371,15 @@ static ant_value_t esm_load_requests(ant_t *js, esm_loading_t *loading, esm_modu
     if (is_err(result)) return result;
 
     esm_module_t *required = request->module;
+    if (request->phase == ESM_PHASE_SOURCE) {
+      result = esm_load_module_source(js, required, request->specifier.str);
+      if (is_err(result)) return result;
+      continue;
+    }
     if (!required) continue;
     if (required->status == ESM_MODULE_UNLOADED) {
       result = esm_load_graph(js, loading, required, Ant_Value_Undefined);
+      if (!is_err(result) && request->phase == ESM_PHASE_DEFER) result = esm_check_deferred_source(js, required);
       if (is_err(result)) return result;
     }
 
@@ -2428,7 +2447,7 @@ static void esm_unload_module(esm_module_t *mod) {
   mod->source = NULL;
   mod->cyclic = false;
   mod->status = ESM_MODULE_UNLOADED;
-  mod->namespace_obj = mod->module_ctx = Ant_Value_Undefined;
+  mod->namespace_obj = mod->module_ctx = mod->deferred_ns = Ant_Value_Undefined;
 }
 
 static ant_value_t esm_prepare_module(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
@@ -2474,7 +2493,16 @@ static ant_value_t esm_evaluate_commonjs(ant_t *js, esm_module_t *mod, ant_value
   return result;
 }
 
+// An import() keeps the error of a module that threw, while require() runs the module again.
 ant_value_t esm_evaluate_synthetic(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
+  bool required = is_object_type(require_module);
+  if (mod->failed && required) {
+    mod->failed = false;
+    mod->error = Ant_Value_Undefined;
+    mod->cycle_root = NULL;
+    mod->status = ESM_MODULE_LINKED;
+    esm_unload_module(mod);
+  }
   if (mod->status == ESM_MODULE_UNLOADED) {
     ant_value_t prepared = esm_prepare_module(js, mod, require_module);
     if (is_err(prepared)) return prepared;
@@ -2487,8 +2515,12 @@ ant_value_t esm_evaluate_synthetic(ant_t *js, esm_module_t *mod, ant_value_t req
     : esm_evaluate_commonjs(js, mod, require_module);
 
   if (is_err(result)) {
-    esm_unload_module(mod);
-    return result;
+    if (required) {
+      esm_unload_module(mod);
+      return result;
+    }
+    esm_fail_module(mod, js_take_thrown(js, result));
+    return js_throw(js, mod->error);
   }
   esm_finish_namespace(js, mod);
   mod->status = ESM_MODULE_LOADED;
@@ -2888,6 +2920,23 @@ ant_value_t js_esm_import_sync(ant_t *js, ant_value_t specifier) {
   return js_esm_import_sync_from(js, specifier, NULL);
 }
 
+static ant_value_t esm_import_deferred(ant_t *js, esm_module_t *module, ant_value_t *pending);
+
+static ant_value_t esm_import_phase_sync(ant_t *js, ant_value_t specifier, const sv_atom_t *marker) {
+  esm_module_t *module = NULL;
+  ant_value_t ns = esm_import_from_attrs(js, specifier, NULL, Ant_Value_Undefined, &module);
+  if (is_err(ns)) return ns;
+
+  bool source = marker->len == SV_IMPORT_SOURCE_PHASE_LEN && memcmp(marker->str, SV_IMPORT_SOURCE_PHASE, marker->len) == 0;
+  if (source) return esm_load_module_source(js, module, js_getstr(js, specifier, NULL));
+  if (!module) return ns;
+
+  ant_value_t pending = Ant_Value_Undefined;
+  ns = esm_import_deferred(js, module, &pending);
+  if (vtype(pending) == kTypePromise) js_run_event_loop(js);
+  return ns;
+}
+
 // A linked module already holds what its import declarations load, in source order.
 ant_value_t js_esm_import_declared(ant_t *js, ant_value_t specifier, const sv_atom_t *type) {
   const ant_module_t *ctx = js->modules.module_stack;
@@ -2898,6 +2947,7 @@ ant_value_t js_esm_import_declared(ant_t *js, ant_value_t specifier, const sv_at
   GC_ROOT_SCOPE(root_mark, js);
   ant_value_t attrs = Ant_Value_Undefined;
   GC_ROOT_PIN(js, attrs);
+  if (type && type->str[0] == '\x01') return esm_import_phase_sync(js, specifier, type);
   if (type) {
     attrs = Ant_Object_CreateBare(js);
     js_set(js, attrs, "type", js_mkstr(js, type->str, type->len));
@@ -2905,11 +2955,71 @@ ant_value_t js_esm_import_declared(ant_t *js, ant_value_t specifier, const sv_at
   return esm_import_sync(js, specifier, NULL, attrs);
 }
 
-ant_value_t js_esm_import_dynamic_ex(ant_t *js, ant_value_t specifier, const char *base_path, ant_value_t attrs, ant_value_t *out_tla_promise) {
+static ant_value_t esm_gate_fulfilled(ant_params_t) {
+  ant_value_t tracker = js_get_slot(call_func, SLOT_DATA);
+  double remaining = Ant_Value_AsNumberUnchecked(js_get_slot(tracker, SLOT_DATA)) - 1;
+  js_set_slot(tracker, SLOT_DATA, Ant_Value_FromNumber(remaining));
+  if (remaining == 0) js_resolve_promise(js, js_get_slot(tracker, SLOT_AUX), Ant_Value_Undefined);
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t esm_gate_rejected(ant_params_t) {
+  js_reject_promise(js, js_get_slot(js_get_slot(call_func, SLOT_DATA), SLOT_AUX), nargs > 0 ? args[0] : Ant_Value_Undefined);
+  return Ant_Value_Undefined;
+}
+
+// Loads and links a deferred module, and runs just the parts of its graph that await.
+static ant_value_t esm_import_deferred(ant_t *js, esm_module_t *module, ant_value_t *pending) {
+  *pending = Ant_Value_Undefined;
+  ant_value_t prepared = esm_prepare_module(js, module, Ant_Value_Undefined);
+  if (!is_err(prepared)) prepared = esm_check_deferred_source(js, module);
+  if (is_err(prepared)) return prepared;
+
+  esm_module_list_t list = {0};
+  if (!esm_gather_async_dependencies(js, module, &list)) return js_mkerr(js, "oom");
+  if (!list.count) return esm_phase_object(js, module, ESM_PHASE_DEFER);
+
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t error = Ant_Value_Undefined;
+  GC_ROOT_PIN(js, error);
+  ant_value_t gate = js_mkpromise(js);
+  GC_ROOT_PIN(js, gate);
+  ant_value_t tracker = Ant_Object_CreateBare(js);
+  GC_ROOT_PIN(js, tracker);
+  js_set_slot_wb(js, tracker, SLOT_AUX, gate);
+  ant_value_t fulfilled = js_make_data_cfunc(js, tracker, esm_gate_fulfilled);
+  GC_ROOT_PIN(js, fulfilled);
+  ant_value_t rejected = js_make_data_cfunc(js, tracker, esm_gate_rejected);
+  GC_ROOT_PIN(js, rejected);
+
+  int waiting = 0;
+  bool failed = false;
+  for (int i = 0; i < list.count; i++) {
+    ant_value_t result = esm_evaluate(js, list.items[i], Ant_Value_Undefined);
+    if (is_err(result)) {
+      ant_value_t thrown = js_take_thrown(js, result);
+      if (!failed) error = thrown;
+      failed = true;
+    } else if (vtype(result) == kTypePromise && result == esm_module_promise(list.items[i])) {
+      Ant_Promise_Observe(js, result, fulfilled, rejected);
+      waiting++;
+    }
+  }
+  free(list.items);
+  js_set_slot(tracker, SLOT_DATA, Ant_Value_FromNumber(waiting));
+
+  if (failed) return js_throw(js, error);
+  if (waiting) *pending = gate;
+  return esm_phase_object(js, module, ESM_PHASE_DEFER);
+}
+
+ant_value_t js_esm_import_dynamic_ex(ant_t *js, ant_value_t specifier, const char *base_path, ant_value_t attrs, esm_phase_t phase, ant_value_t *out_tla_promise) {
   *out_tla_promise = Ant_Value_Undefined;
   esm_module_t *module = NULL;
   ant_value_t ns = esm_import_from_attrs(js, specifier, base_path, attrs, &module);
+  if (phase == ESM_PHASE_SOURCE && !is_err(ns)) return esm_load_module_source(js, module, js_getstr(js, specifier, NULL));
   if (!module) return ns;
+  if (phase == ESM_PHASE_DEFER) return esm_import_deferred(js, module, out_tla_promise);
 
   ant_esm_state_t *state = js->modules.state;
   state->dynamic_import_depth++;
@@ -2964,6 +3074,7 @@ ant_value_t js_esm_make_file_url(ant_t *js, const char *path) {
 
 static void gc_mark_module(ant_t *js, const esm_module_t *mod, gc_mark_fn mark) {
   mark(js, mod->namespace_obj);
+  mark(js, mod->deferred_ns);
   mark(js, mod->default_export);
   mark(js, mod->module_ctx);
   mark(js, mod->error);

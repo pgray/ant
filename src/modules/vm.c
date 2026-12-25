@@ -16,6 +16,7 @@
 #include "protectors.h"
 #include "gc/object_arenas.h"
 
+#include "esm/import.h"
 #include "silver/engine.h"
 #include "silver/vm.h"
 #include "silver/code_unit.h"
@@ -388,12 +389,14 @@ ant_value_t js_vm_dynamic_import(ant_t *js, sv_code_unit_t *unit, ant_value_t sp
   ant_value_t outcome;
 
   if (is_callable(handler)) {
+    static const char *const phases[] = { "evaluation", "defer", "source" };
+    const char *phase = phases[js_import_phase(js, &options)];
     ant_value_t name = js_tostring_val(js, specifier);
     ant_value_t attributes = is_object_type(options) ? js_get(js, options, "with") : Ant_Value_Undefined;
     if (!is_object_type(attributes)) attributes = Ant_Object_CreateBare(js);
     
-    ant_value_t argv[3] = { name, vm_import_referrer(unit), attributes };
-    outcome = is_err(name) ? name : sv_vm_call(js->vm, js, handler, Ant_Value_Undefined, argv, 3, NULL, Ant_Value_Undefined);
+    ant_value_t argv[4] = { name, vm_import_referrer(unit), attributes, js_mkstr(js, phase, strlen(phase)) };
+    outcome = is_err(name) ? name : sv_vm_call(js->vm, js, handler, Ant_Value_Undefined, argv, 4, NULL, Ant_Value_Undefined);
   } else outcome = js_mkerr_code(
     js, JS_ERR_TYPE, "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",
     "A dynamic import callback was not specified."

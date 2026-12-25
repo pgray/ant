@@ -762,7 +762,8 @@ static size_t strobj(ant_t *js, ant_value_t obj, char *buf, size_t len) {
   if (js_proxy_is_host(obj)) return strobj_host_proxy(js, obj, buf, len);
   
   const ant_proxy_state_t *proxy = is_proxy(obj) ? get_proxy_data(obj) : NULL;
-  if (proxy) return strobj_proxy(js, obj, proxy, buf, len);
+  if (proxy && !js_is_namespace_object(obj)) return strobj_proxy(js, obj, proxy, buf, len);
+  if (proxy) obj = proxy->target;
   
   int ref = get_circular_ref(js, obj);
   if (ref) return strobj_circular(buf, len, ref);

@@ -8,12 +8,6 @@ typedef struct {
   uint32_t len;
 } esm_name_t;
 
-typedef enum: uint8_t {
-  ESM_PHASE_EVALUATION,
-  ESM_PHASE_DEFER,
-  ESM_PHASE_SOURCE,
-} esm_phase_t;
-
 typedef struct {
   esm_name_t specifier;
   esm_name_t type;
@@ -54,6 +48,7 @@ typedef struct {
   int request;
   esm_export_kind_t kind;
   esm_binding_kind_t binding;
+  esm_phase_t phase;
 } esm_export_t;
 
 typedef struct {
@@ -85,6 +80,7 @@ struct esm_record {
   bool has_tla;
   bool typescript;
   bool exports_function;
+  bool defers;
   bool linked;
   bool dynamic;
 };
@@ -106,9 +102,13 @@ esm_export_t *esm_exports_add(esm_exports_t *exports, esm_name_t name, bool *add
 ant_value_t esm_request_namespace(ant_t *js, const esm_request_t *request);
 ant_value_t esm_link_modules(ant_t *js, const esm_module_list_t *modules);
 ant_value_t esm_link_dynamic_exports(ant_t *js, esm_module_t *mod);
+ant_value_t esm_mirror_namespace(ant_t *js, esm_module_t *mod, ant_value_t ns);
 
 ant_value_t esm_instantiate_module(ant_t *js, esm_module_t *mod);
 ant_value_t esm_evaluate(ant_t *js, esm_module_t *mod, ant_value_t require_module);
+void esm_fail_module(esm_module_t *mod, ant_value_t error);
+ant_value_t esm_evaluate_sync(ant_t *js, esm_module_t *mod);
+bool esm_gather_async_dependencies(ant_t *js, esm_module_t *mod, esm_module_list_t *list);
 ant_value_t esm_evaluate_synthetic(ant_t *js, esm_module_t *mod, ant_value_t require_module);
 ant_value_t esm_module_promise(const esm_module_t *mod);
 bool esm_graph_is_async(ant_t *js, esm_module_t *mod);

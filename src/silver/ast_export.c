@@ -88,6 +88,10 @@ static void syntax_set_str(syntax_export_ctx_t *ctx, ant_value_t obj, const char
   syntax_set(ctx, obj, key, syntax_str(ctx, value));
 }
 
+static void syntax_set_phase(syntax_export_ctx_t *ctx, ant_value_t obj, const sv_ast_t *node) {
+  if (node->flags & (IMPORT_SOURCE | IMPORT_DEFER)) syntax_set_str(ctx, obj, "phase", node->flags & IMPORT_DEFER ? "defer" : "source");
+}
+
 static void syntax_set_bool(syntax_export_ctx_t *ctx, ant_value_t obj, const char *key, bool value) {
   syntax_set(ctx, obj, key, Ant_Value_FromBool(value));
 }
@@ -605,6 +609,7 @@ static syntax_exported_t syntax_export_node(
   case N_IMPORT:
     syntax_set_child(ctx, &out, "source", ast_right(node), SYNTAX_ROLE_EXPRESSION);
     syntax_set_child(ctx, &out, "options", ast_left(node), SYNTAX_ROLE_EXPRESSION);
+    syntax_set_phase(ctx, out.value, node);
     syntax_add_common(ctx, &out, "ImportExpression");
     return out;
   case N_BLOCK:
@@ -732,6 +737,7 @@ static syntax_exported_t syntax_export_node(
   case N_IMPORT_DECL:
     syntax_set(ctx, out.value, "specifiers", syntax_export_list(ctx, ast_args(node), SYNTAX_ROLE_IMPORT_SPECIFIER, &out));
     syntax_set_child(ctx, &out, "source", ast_right(node), SYNTAX_ROLE_EXPRESSION);
+    syntax_set_phase(ctx, out.value, node);
     syntax_add_common(ctx, &out, "ImportDeclaration");
     return out;
   case N_IMPORT_SPEC: {

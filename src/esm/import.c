@@ -61,7 +61,8 @@ static const char *js_import_base_path(ant_t *js, ant_value_t module_ctx) {
   return base_path ? base_path : js->filename;
 }
 
-static ant_value_t js_import_check_attribute_values(ant_t *js, ant_value_t attrs) {
+// Copies the enumerable string attributes, so that nothing else of the object is ever read.
+static ant_value_t js_import_copy_attributes(ant_t *js, ant_value_t attrs) {
   GC_ROOT_SCOPE(root_mark, js);
   GC_ROOT_PIN(js, attrs);
   
@@ -74,6 +75,8 @@ static ant_value_t js_import_check_attribute_values(ant_t *js, ant_value_t attrs
 
   ant_value_t key = Ant_Value_Undefined;
   GC_ROOT_PIN(js, key);
+  ant_value_t copy = Ant_Object_CreateBare(js);
+  GC_ROOT_PIN(js, copy);
 
   ant_offset_t key_count = js_arr_len(js, keys);
   for (ant_offset_t i = 0; i < key_count; i++) {
@@ -84,9 +87,10 @@ static ant_value_t js_import_check_attribute_values(ant_t *js, ant_value_t attrs
     if (!is_err(val) && vtype(val) != kTypeString)
       val = js_mkerr_typed(js, JS_ERR_TYPE, "Import attribute values must be strings");
     if (is_err(val)) return val;
+    js_setprop(js, copy, key, val);
   }
 
-  return Ant_Value_Undefined;
+  return copy;
 }
 
 static ant_value_t js_import_attributes(ant_t *js, ant_value_t options) {
@@ -98,12 +102,29 @@ static ant_value_t js_import_attributes(ant_t *js, ant_value_t options) {
   if (is_err(attrs) || vtype(attrs) == kTypeUndefined) return attrs;
   if (!is_object_type(attrs)) return js_mkerr_typed(js, JS_ERR_TYPE, "The 'with' option must be an object");
 
-  ant_value_t checked = js_import_check_attribute_values(js, attrs);
-  return is_err(checked) ? checked : attrs;
+  return js_import_copy_attributes(js, attrs);
 }
 
-static ant_value_t builtin_import_tla_resolve(ant_params_t) {
-  return js_get_slot(call_func, SLOT_DATA);
+static ant_value_t builtin_import_evaluated(ant_params_t) {
+  js_resolve_promise(js, js_get_slot(call_func, SLOT_DATA), js_get_slot(call_func, SLOT_AUX));
+  return Ant_Value_Undefined;
+}
+
+static ant_value_t builtin_import_failed(ant_params_t) {
+  js_reject_promise(js, js_get_slot(call_func, SLOT_DATA), nargs > 0 ? args[0] : Ant_Value_Undefined);
+  return Ant_Value_Undefined;
+}
+
+static void js_import_settle_with(ant_t *js, ant_value_t promise, ant_value_t ns, ant_value_t evaluation) {
+  GC_ROOT_SCOPE(mark, js);
+  GC_ROOT_PIN(js, ns);
+  GC_ROOT_PIN(js, evaluation);
+  ant_value_t evaluated = js_make_data_cfunc(js, promise, builtin_import_evaluated);
+  GC_ROOT_PIN(js, evaluated);
+  js_set_slot_wb(js, evaluated, SLOT_AUX, ns);
+  ant_value_t failed = js_make_data_cfunc(js, promise, builtin_import_failed);
+  GC_ROOT_PIN(js, failed);
+  Ant_Promise_Observe(js, evaluation, evaluated, failed);
 }
 
 enum {
@@ -111,6 +132,7 @@ enum {
   IMPORT_JOB_SPECIFIER,
   IMPORT_JOB_ATTRS,
   IMPORT_JOB_BASE,
+  IMPORT_JOB_PHASE,
   IMPORT_JOB_FIELD_COUNT,
 };
 
@@ -152,12 +174,16 @@ static ant_value_t builtin_import_job(ant_params_t) {
   ant_value_t promise = args[IMPORT_JOB_PROMISE];
   ant_value_t base = args[IMPORT_JOB_BASE];
   
+  esm_phase_t phase = (esm_phase_t)Ant_Value_AsNumberUnchecked(args[IMPORT_JOB_PHASE]);
   ant_value_t evaluation = Ant_Value_Undefined;
-  ant_value_t ns = js_esm_import_dynamic_ex(js, args[IMPORT_JOB_SPECIFIER], js_import_job_base_path(js, base), args[IMPORT_JOB_ATTRS], &evaluation);
+  ant_value_t ns = js_esm_import_dynamic_ex(
+    js, args[IMPORT_JOB_SPECIFIER], js_import_job_base_path(js, base),
+    args[IMPORT_JOB_ATTRS], phase, &evaluation
+  );
 
   if (is_err(ns)) js_reject_promise(js, promise, js_take_thrown(js, ns));
   else if (vtype(evaluation) != kTypePromise) js_import_settle_after(js, promise, ns, 1);
-  else js_resolve_promise(js, promise, js_promise_then(js, evaluation, js_make_data_cfunc(js, ns, builtin_import_tla_resolve), Ant_Value_Undefined));
+  else js_import_settle_with(js, promise, ns, evaluation);
   
   return Ant_Value_Undefined;
 }
@@ -172,27 +198,20 @@ static ant_value_t js_import_job_base(ant_t *js, ant_value_t call_func) {
   return js->filename ? js_mkstr(js, js->filename, strlen(js->filename)) : Ant_Value_Undefined;
 }
 
-static bool js_import_is_source_phase(ant_t *js, ant_value_t marker) {
+// `import.source(x)` and `import.defer(x, options)` compile to import() calls marked in their options.
+esm_phase_t js_import_phase(ant_t *js, ant_value_t *options) {
+  bool listed = vtype(*options) == kTypeArray && js_arr_len(js, *options) == 2;
+  ant_value_t marker = listed ? js_arr_get(js, *options, 0) : *options;
+  if (vtype(marker) != kTypeString) return ESM_PHASE_EVALUATION;
+
   size_t len = 0;
   const char *str = js_getstr(js, marker, &len);
-  return str && len == SV_IMPORT_SOURCE_PHASE_LEN && memcmp(str, SV_IMPORT_SOURCE_PHASE, len) == 0;
-}
+  bool source = len == SV_IMPORT_SOURCE_PHASE_LEN && memcmp(str, SV_IMPORT_SOURCE_PHASE, len) == 0;
+  bool defer = len == SV_IMPORT_DEFER_PHASE_LEN && memcmp(str, SV_IMPORT_DEFER_PHASE, len) == 0;
+  if (!source && !defer) return ESM_PHASE_EVALUATION;
 
-static ant_value_t js_import_source_phase(ant_t *js, ant_value_t specifier, ant_value_t call_func) {
-  ant_value_t base = js_import_job_base(js, call_func);
-  ant_value_t resolved = js_esm_resolve_specifier(js, specifier, js_import_job_base_path(js, base));
-  if (is_err(resolved)) return resolved;
-  
-  static const char code[] = "ERR_SOURCE_PHASE_NOT_DEFINED";
-  ant_value_t props = Ant_Object_CreateBare(js);
-  js_set(js, props, "code", js_mkstr(js, code, sizeof(code) - 1));
-  size_t len = 0;
-  const char *url = js_getstr(js, resolved, &len);
-  
-  return js_mkerr_props(
-    js, JS_ERR_SYNTAX, props,
-    "Source phase import object is not defined for module '%.*s'", (int)len, url ? url : ""
-  );
+  *options = listed ? js_arr_get(js, *options, 1) : Ant_Value_Undefined;
+  return source ? ESM_PHASE_SOURCE : ESM_PHASE_DEFER;
 }
 
 ant_value_t js_builtin_import(ant_params_t) {
@@ -202,10 +221,10 @@ ant_value_t js_builtin_import(ant_params_t) {
   ant_value_t specifier = vtype(args[0]) == kTypeString ? args[0] : coerce_to_str_hint(js, args[0], 1);
   if (specifier != args[0]) GC_ROOT_PIN(js, specifier);
   
-  bool source_phase = nargs >= 2 && vtype(args[1]) == kTypeString && js_import_is_source_phase(js, args[1]);
+  ant_value_t options = nargs >= 2 ? args[1] : Ant_Value_Undefined;
+  esm_phase_t phase = js_import_phase(js, &options);
   ant_value_t attrs = is_err(specifier) ? specifier
-    : source_phase ? js_import_source_phase(js, specifier, call_func)
-    : js_import_attributes(js, nargs >= 2 ? args[1] : Ant_Value_Undefined);
+    : js_import_attributes(js, options);
   if (is_object_type(attrs)) GC_ROOT_PIN(js, attrs);
   
   if (is_err(attrs)) {
@@ -222,6 +241,7 @@ ant_value_t js_builtin_import(ant_params_t) {
     [IMPORT_JOB_SPECIFIER] = specifier,
     [IMPORT_JOB_ATTRS] = attrs,
     [IMPORT_JOB_BASE] = base,
+    [IMPORT_JOB_PHASE] = Ant_Value_FromNumber(phase),
   };
   
   queue_microtask_with_args(js, Ant_Function_Create(builtin_import_job), fields, IMPORT_JOB_FIELD_COUNT);

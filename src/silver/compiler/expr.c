@@ -357,9 +357,15 @@ static __attribute__((noinline)) void compile_dynamic_import(sv_compiler_t *c, s
   bool module_binding = has_module_import_binding(c);
   if (module_binding) emit_get_module_import_binding(c);
   compile_expr(c, ast_right(node));
-  if (node->flags & 1) emit_constant(c, sv_const_str(c, SV_IMPORT_SOURCE_PHASE, SV_IMPORT_SOURCE_PHASE_LEN));
-  else if (ast_left(node)) compile_expr(c, ast_left(node));
-  else emit_op(c, OP_UNDEF);
+  bool defer = node->flags & IMPORT_DEFER;
+  if (node->flags & IMPORT_SOURCE) emit_constant(c, sv_const_str(c, SV_IMPORT_SOURCE_PHASE, SV_IMPORT_SOURCE_PHASE_LEN));
+  if (defer) emit_constant(c, sv_const_str(c, SV_IMPORT_DEFER_PHASE, SV_IMPORT_DEFER_PHASE_LEN));
+  if (ast_left(node)) compile_expr(c, ast_left(node));
+  else if (!(node->flags & (IMPORT_SOURCE | IMPORT_DEFER))) emit_op(c, OP_UNDEF);
+  if (defer && ast_left(node)) {
+    emit_op(c, OP_ARRAY);
+    emit_u16(c, 2);
+  }
   if (module_binding) {
     emit_op(c, OP_CALL);
     emit_u16(c, 2);

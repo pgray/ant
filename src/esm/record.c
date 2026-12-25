@@ -123,14 +123,14 @@ static esm_name_t record_node_name(record_builder_t *b, const sv_ast_t *node) {
   return record_name(b, ast_str(node), ast_len(node));
 }
 
-static int record_request(record_builder_t *b, sv_ast_t *stmt) {
+static int record_request(record_builder_t *b, sv_ast_t *stmt, esm_phase_t phase) {
   esm_record_t *record = b->record;
   const sv_ast_t *spec = ast_right(stmt);
   esm_name_t type = {0};
   if (ast_aux(stmt)->str) type = record_name(b, ast_aux(stmt)->str, ast_aux(stmt)->len);
 
   RECORD_PUSH(b, record->requests, record->request_count, b->request_cap, (esm_request_t){
-    .specifier = record_node_name(b, spec), .type = type, .ns = Ant_Value_Undefined,
+    .specifier = record_node_name(b, spec), .type = type, .ns = Ant_Value_Undefined, .phase = phase,
   });
   return record->request_count - 1;
 }
@@ -187,7 +187,9 @@ static bool record_lexical_declaration(const sv_ast_t *binding, void *data) {
 
 static void record_import(record_builder_t *b, sv_ast_t *stmt) {
   esm_record_t *record = b->record;
-  int request = record_request(b, stmt);
+  esm_phase_t phase = stmt->flags & IMPORT_DEFER ? ESM_PHASE_DEFER : stmt->flags & IMPORT_SOURCE ? ESM_PHASE_SOURCE : ESM_PHASE_EVALUATION;
+  int request = record_request(b, stmt, phase);
+  record->defers |= phase == ESM_PHASE_DEFER;
   if (ast_argc(stmt)) RECORD_PUSH(b, record->import_requests, record->import_request_count, b->import_request_cap, request);
 
   for (int i = 0; i < ast_argc(stmt); i++) {
@@ -231,7 +233,7 @@ static void record_export_statement(record_builder_t *b, sv_ast_t *stmt) {
   }
 
   if (!(flags & EX_FROM)) return;
-  int request = record_request(b, stmt);
+  int request = record_request(b, stmt, ESM_PHASE_EVALUATION);
 
   if ((flags & EX_STAR) && !(flags & EX_NAMESPACE)) {
     RECORD_PUSH(b, record->stars, record->star_count, b->star_cap, request);
@@ -283,6 +285,7 @@ static void record_export_clause(record_builder_t *b, const sv_ast_t *stmt) {
       if (!item) return;
       item->target = import->name;
       item->request = import->request;
+      item->phase = record->requests[import->request].phase;
       continue;
     }
 

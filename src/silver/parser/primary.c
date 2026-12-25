@@ -458,31 +458,20 @@ sv_ast_t *parse_primary(sv_parser_t *p) {
   l_import_expr: {
     uint32_t import_off = (uint32_t)p->lx.st.toff;
     p->lx.st.consumed = 1;
-    if (sv_lexer_next(&p->lx) == TOK_DOT && p->goal == SV_PARSE_DETECT) {
-      p->wants_module = true;
-      sv_parse_stop(p);
-      return mk(N_EMPTY);
-    }
-    if (p->lx.st.tok == TOK_DOT) {
+    uint32_t phase = 0;
+    if (sv_lexer_next(&p->lx) == TOK_DOT) {
       p->lx.st.consumed = 1;
-      bool meta = sv_lexer_next(&p->lx) == TOK_IDENTIFIER && p->lx.st.tlen == 4 && memcmp(tok_str(p), "meta", 4) == 0;
-      bool source = !meta && p->lx.st.tok == TOK_IDENTIFIER && p->lx.st.tlen == 6 && memcmp(tok_str(p), "source", 6) == 0;
-      if (source) {
+      bool meta = sv_lexer_next(&p->lx) == TOK_IDENTIFIER && tok_is(p, "meta", 4);
+      if (meta && p->goal == SV_PARSE_DETECT) {
+        p->wants_module = true;
+        sv_parse_stop(p);
+        return mk(N_EMPTY);
+      }
+      if (p->lx.st.tok == TOK_IDENTIFIER) phase = tok_is(p, "source", 6) ? IMPORT_SOURCE : tok_is(p, "defer", 5) ? IMPORT_DEFER : 0;
+      if (phase) {
         p->lx.st.consumed = 1;
-        if (sv_lexer_next(&p->lx) != TOK_LPAREN) {
-          sv_parse_unexpected_token(p);
-          return mk(N_EMPTY);
-        }
-        p->lx.st.consumed = 1;
-        if (sv_lexer_next(&p->lx) == TOK_REST) {
-          sv_parse_unexpected_token(p);
-          return mk(N_EMPTY);
-        }
-        sv_ast_t *n = mk(N_IMPORT);
-        n->flags |= 1;
-        ast_set_right(n, parse_assign(p));
-        expect(p, TOK_RPAREN);
-        return n;
+        sv_lexer_next(&p->lx);
+        goto import_call;
       }
       if (meta && p->goal == SV_PARSE_EVAL) {
         SV_MKERR_TYPED(p->js, JS_ERR_SYNTAX, "Cannot use 'import.meta' outside a module");
@@ -501,6 +490,7 @@ sv_ast_t *parse_primary(sv_parser_t *p) {
       mem->src_end = ast_right(mem)->src_end;
       return mem;
     }
+  import_call:
     if (p->lx.st.tok != TOK_LPAREN) {
       sv_parse_unexpected_token(p);
       return mk(N_EMPTY);
@@ -510,12 +500,16 @@ sv_ast_t *parse_primary(sv_parser_t *p) {
       sv_parse_unexpected_token(p);
       return mk(N_EMPTY);
     }
+    bool outer_no_in = p->no_in;
+    p->no_in = false;
     sv_ast_t *n = mk(N_IMPORT);
+    n->flags |= phase;
     ast_set_right(n, parse_assign(p));
-    if (sv_lexer_next(&p->lx) == TOK_COMMA && (p->lx.st.consumed = 1, sv_lexer_next(&p->lx) != TOK_RPAREN)) {
+    if (phase != IMPORT_SOURCE && sv_lexer_next(&p->lx) == TOK_COMMA && (p->lx.st.consumed = 1, sv_lexer_next(&p->lx) != TOK_RPAREN)) {
       ast_set_left(n, parse_assign(p));
       if (sv_lexer_next(&p->lx) == TOK_COMMA) p->lx.st.consumed = 1;
     }
+    p->no_in = outer_no_in;
     expect(p, TOK_RPAREN);
     return n;
   }

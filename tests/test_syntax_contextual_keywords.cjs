@@ -9,6 +9,8 @@ function parses(src) {
 }
 
 const valid = [
+  "import.defer(1)",
+  "import.defer(1, {},)",
   "(...yield) => 1;",
   "([yield = 1]) => 1;",
   "([yield]) => 1;",
@@ -848,7 +850,9 @@ const invalid = [
   "import(...a)",
   "import, x;",
   "import,1;",
-  "import.defer(1)",
+  "import.defer",
+  "import.defer()",
+  "import.defer(...a)",
   "import.let;",
   "import.meta = 1",
   "import.x",

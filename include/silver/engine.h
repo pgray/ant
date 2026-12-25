@@ -201,6 +201,8 @@ typedef struct {
 
 #define SV_IMPORT_SOURCE_PHASE "\x01import.source"
 #define SV_IMPORT_SOURCE_PHASE_LEN 14
+#define SV_IMPORT_DEFER_PHASE "\x01import.defer"
+#define SV_IMPORT_DEFER_PHASE_LEN 13
 
 typedef enum {
   SV_TI_UNKNOWN = 0,

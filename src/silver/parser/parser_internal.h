@@ -169,6 +169,10 @@ static inline const char *tok_str(sv_parser_t *p) {
   return &p->lx.code[p->lx.st.toff]; 
 }
 
+static inline bool tok_is(const sv_parser_t *p, const char *text, uint32_t len) {
+  return p->lx.st.tlen == len && memcmp(p->lx.code + p->lx.st.toff, text, len) == 0;
+}
+
 static inline sv_ast_t *mk_num(sv_parser_t *p, double val) {
   sv_ast_t *n = mk(N_NUMBER);
   ast_numeric_mut(n)->value = val;

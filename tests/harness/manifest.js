@@ -384,6 +384,7 @@ export function targets() {
     'test_escape_unescape.cjs',
     'test_compile_time_linear.cjs',
     'test_esm_package_self_reference.cjs',
+    'test_esm_import_defer.cjs',
     'test_esm_linking.cjs',
     'test_esm_package_targets.cjs',
     'test_events_key_cache.cjs',

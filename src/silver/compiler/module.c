@@ -64,7 +64,9 @@ void compile_import_decl(sv_compiler_t *c, sv_ast_t *node) {
   if (!repl_top && ast_argc(node) == 0) return;
 
   compile_expr(c, ast_right(node));
-  emit_import_sync(c, node);
+  if (repl_top && node->flags & IMPORT_DEFER) emit_atom_op(c, OP_IMPORT_SYNC_TYPE, SV_IMPORT_DEFER_PHASE, SV_IMPORT_DEFER_PHASE_LEN);
+  else if (repl_top && node->flags & IMPORT_SOURCE) emit_atom_op(c, OP_IMPORT_SYNC_TYPE, SV_IMPORT_SOURCE_PHASE, SV_IMPORT_SOURCE_PHASE_LEN);
+  else emit_import_sync(c, node);
 
   if (ast_argc(node) == 0) {
     emit_op(c, OP_POP);

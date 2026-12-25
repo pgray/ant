@@ -47,7 +47,7 @@ static bool is_default_name(esm_name_t name) {
 }
 
 static bool export_same_binding(const esm_export_t *a, const esm_export_t *b) {
-  return a->kind == b->kind && a->owner == b->owner && a->target.str == b->target.str;
+  return a->kind == b->kind && a->owner == b->owner && a->phase == b->phase && a->target.str == b->target.str;
 }
 
 static bool module_is_static(const esm_module_t *mod) {
@@ -383,7 +383,7 @@ ant_value_t esm_export_value(ant_t *js, ant_value_t ns, const char *name, size_t
 
   ant_object_t *ptr = js_obj_ptr(ns);
   int32_t slot = ptr->shape ? ant_shape_lookup_interned(ptr->shape, name) : -1;
-  bool declared = slot >= 0 && !ant_shape_prop_at(ptr->shape, (uint32_t)slot)->has_getter && !is_default_name((esm_name_t){name, len});
+  bool declared = slot >= 0 && !ant_shape_prop_at(ptr->shape, (uint32_t)slot)->has_getter && !is_default_name((esm_name_t){ name, (uint32_t)len });
 
   ant_value_t stored = Ant_Value_Undefined;
   if (__builtin_expect(declared, 1)) store_own_data_slot(js, ptr, (uint32_t)slot, name, value);
@@ -419,7 +419,7 @@ static ant_value_t namespace_add_alias(ant_t *js, ant_value_t owner, esm_name_t 
 }
 
 ant_value_t esm_request_namespace(ant_t *js, const esm_request_t *request) {
-  return request->module ? request->module->namespace_obj : request->ns;
+  return request->module ? esm_phase_object(js, request->module, request->phase) : request->ns;
 }
 
 static int export_order(const void *left, const void *right) {
@@ -434,7 +434,7 @@ static ant_value_t namespace_bind(ant_t *js, esm_module_t *mod, const esm_export
   ant_value_t ns = mod->namespace_obj;
 
   if (item->kind == ESM_EXPORT_NAMESPACE) {
-    ant_value_t value = item->owner ? item->owner->namespace_obj : esm_request_namespace(js, &mod->record->requests[item->request]);
+    ant_value_t value = item->owner ? esm_phase_object(js, item->owner, item->phase) : esm_request_namespace(js, &mod->record->requests[item->request]);
     return namespace_store(js, ns, item->name.str, item->name.len, value);
   }
 
@@ -504,6 +504,39 @@ ant_value_t esm_link_modules(ant_t *js, const esm_module_list_t *modules) {
   }
 
   for (int i = 0; i < modules->count; i++) modules->items[i]->status = ESM_MODULE_LINKED;
+  return Ant_Value_Undefined;
+}
+
+// Fills the namespace of a deferred import once the module it stands for has evaluated.
+ant_value_t esm_mirror_namespace(ant_t *js, esm_module_t *mod, ant_value_t ns) {
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t source = mod->namespace_obj;
+  ant_value_t keys = js_own_property_keys(js, source, false, false);
+  if (is_err(keys)) return keys;
+  GC_ROOT_PIN(js, keys);
+
+  for (ant_offset_t i = 0; i < js_arr_len(js, keys); i++) {
+    esm_name_t name = {0};
+    size_t len = 0;
+    const char *str = js_getstr(js, js_arr_get(js, keys, i), &len);
+    if (len == 4 && memcmp(str, "then", 4) == 0) continue;
+    name = (esm_name_t){ intern_string(js, str, len), (uint32_t)len };
+    if (!name.str) return js_mkerr(js, "oom");
+
+    const esm_export_t *item = mod->record ? esm_exports_find(&mod->record->exports, name.str) : NULL;
+    if (item && item->kind == ESM_EXPORT_BOUND && is_object_type(item->owner->namespace_obj)) {
+      ant_value_t aliased = namespace_add_alias(js, item->owner->namespace_obj, item->key, ns, name);
+      if (is_err(aliased)) return aliased;
+    }
+
+    if (esm_namespace_uninitialized(source, name.str)) namespace_declare_uninitialized(js, ns, name);
+    else {
+      ant_value_t value = js_get(js, source, name.str);
+      if (is_err(value)) return value;
+      value = namespace_store(js, ns, name.str, name.len, value);
+      if (is_err(value)) return value;
+    }
+  }
   return Ant_Value_Undefined;
 }
 

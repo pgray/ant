@@ -25,7 +25,7 @@ static ant_value_t throw_cached_error(ant_t *js, const esm_module_t *mod) {
   return js_throw(js, mod->error);
 }
 
-static void module_fail(esm_module_t *mod, ant_value_t error) {
+void esm_fail_module(esm_module_t *mod, ant_value_t error) {
   mod->status = ESM_MODULE_LOADED;
   mod->failed = true;
   mod->error = error;
@@ -213,7 +213,7 @@ static void module_settled(ant_t *js, esm_module_t *mod, ant_value_t value) {
 
 static void module_rejected(ant_t *js, esm_module_t *mod, ant_value_t error) {
   if (mod->status == ESM_MODULE_LOADED) return;
-  module_fail(mod, error);
+  esm_fail_module(mod, error);
 
   if (vtype(mod->promise) == kTypePromise) js_reject_promise(js, mod->promise, error);
   for (int i = 0; i < mod->async_parent_count; i++) module_rejected(js, mod->async_parents[i], error);
@@ -238,9 +238,90 @@ static ant_value_t evaluate_dependency(ant_t *js, esm_evaluation_t *evaluation, 
   return module_add_async_parent(required, mod) ? Ant_Value_Undefined : js_mkerr(js, "oom");
 }
 
+static bool module_scc_evaluated(const esm_module_t *mod) {
+  return (mod->cycle_root ? mod->cycle_root : mod)->status == ESM_MODULE_LOADED;
+}
+
+static bool gather_async_dependencies(esm_module_t *mod, esm_module_list_t *list, uint32_t visit) {
+  if (mod->visit == visit) return true;
+  mod->visit = visit;
+
+  if (!mod->record) return true;
+  if (module_scc_evaluated(mod) && !(mod->record->has_tla && mod->failed)) return true;
+  if (mod->status != ESM_MODULE_LINKED || mod->record->has_tla) return esm_module_list_push(list, mod);
+
+  for (int i = 0; i < mod->record->request_count; i++) {
+    const esm_request_t *request = &mod->record->requests[i];
+    if (!request->module || request->phase == ESM_PHASE_SOURCE) continue;
+    if (!gather_async_dependencies(request->module, list, visit)) return false;
+  }
+  return true;
+}
+
+bool esm_gather_async_dependencies(ant_t *js, esm_module_t *mod, esm_module_list_t *list) {
+  return gather_async_dependencies(mod, list, ++js->modules.state->graph_visit);
+}
+
+static bool module_list_add(esm_module_list_t *list, esm_module_t *mod) {
+  for (int i = 0; i < list->count; i++) if (list->items[i] == mod) return true;
+  return esm_module_list_push(list, mod);
+}
+
+// Only the asynchronous part of a deferred dependency runs along with its importer.
+static ant_value_t evaluate_with_deferred(ant_t *js, esm_evaluation_t *evaluation, esm_module_t *mod) {
+  const esm_record_t *record = mod->record;
+  esm_module_list_t list = {0};
+  bool listed = true;
+
+  for (int i = 0; listed && i < record->request_count; i++) {
+    const esm_request_t *request = &record->requests[i];
+    if (!request->module || request->phase == ESM_PHASE_SOURCE) continue;
+    if (request->phase == ESM_PHASE_EVALUATION) {
+      listed = module_list_add(&list, request->module);
+      continue;
+    }
+    esm_module_list_t async = {0};
+    listed = esm_gather_async_dependencies(js, request->module, &async);
+    for (int j = 0; listed && j < async.count; j++) listed = module_list_add(&list, async.items[j]);
+    free(async.items);
+  }
+
+  ant_value_t result = listed ? Ant_Value_Undefined : js_mkerr(js, "oom");
+  for (int i = 0; !is_err(result) && i < list.count; i++) result = evaluate_dependency(js, evaluation, mod, list.items[i]);
+  free(list.items);
+  return result;
+}
+
+static bool ready_for_sync_execution(esm_module_t *mod, uint32_t visit) {
+  if (!mod->record) return mod->status != ESM_MODULE_EVALUATING;
+  if (mod->visit == visit) return true;
+  mod->visit = visit;
+
+  if (module_scc_evaluated(mod)) return true;
+  if (mod->status != ESM_MODULE_LINKED || mod->record->has_tla) return false;
+
+  for (int i = 0; i < mod->record->request_count; i++) {
+    const esm_request_t *request = &mod->record->requests[i];
+    if (!request->module || request->phase == ESM_PHASE_SOURCE) continue;
+    if (!ready_for_sync_execution(request->module, visit)) return false;
+  }
+  return true;
+}
+
+ant_value_t esm_evaluate_sync(ant_t *js, esm_module_t *mod) {
+  if (!ready_for_sync_execution(mod, ++js->modules.state->graph_visit))
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Deferred module '%s' cannot be evaluated synchronously yet", mod->resolved_path);
+  ant_value_t result = esm_evaluate(js, mod, Ant_Value_Undefined);
+  return is_err(result) ? result : Ant_Value_Undefined;
+}
+
 static ant_value_t evaluate_module(ant_t *js, esm_evaluation_t *evaluation, esm_module_t *mod) {
+  if (!mod->record) {
+    ant_value_t require_module = evaluation->stack.count ? Ant_Value_Undefined : evaluation->require_module;
+    if (mod->failed && !is_object_type(require_module)) return throw_cached_error(js, mod);
+    return esm_evaluate_synthetic(js, mod, require_module);
+  }
   if (mod->failed) return throw_cached_error(js, mod);
-  if (!mod->record) return esm_evaluate_synthetic(js, mod, evaluation->stack.count ? Ant_Value_Undefined : evaluation->require_module);
   if (mod->status != ESM_MODULE_LINKED) return Ant_Value_Undefined;
 
   if (!esm_module_list_push(&evaluation->stack, mod)) return js_mkerr(js, "oom");
@@ -250,14 +331,14 @@ static ant_value_t evaluate_module(ant_t *js, esm_evaluation_t *evaluation, esm_
   mod->pending_dependencies = 0;
 
   const esm_record_t *record = mod->record;
-  for (int i = 0; i < record->request_count; i++) {
-    esm_module_t *required = record->requests[i].module;
-    if (!required) continue;
-    ant_value_t result = evaluate_dependency(js, evaluation, mod, required);
-    if (is_err(result)) return result;
+  ant_value_t result = record->defers ? evaluate_with_deferred(js, evaluation, mod) : Ant_Value_Undefined;
+  for (int i = 0; !record->defers && !is_err(result) && i < record->request_count; i++) {
+    const esm_request_t *request = &record->requests[i];
+    if (request->module && request->phase != ESM_PHASE_SOURCE) result = evaluate_dependency(js, evaluation, mod, request->module);
   }
+  if (is_err(result)) return result;
 
-  ant_value_t result = Ant_Value_Undefined;
+  result = Ant_Value_Undefined;
   if (mod->pending_dependencies > 0 || record->has_tla) {
     mod->async_order = ++js->modules.state->async_order;
     if (mod->pending_dependencies == 0) run_async_module(js, mod);
@@ -298,6 +379,7 @@ static ant_value_t observe_evaluation(ant_t *js, esm_module_t *mod) {
 
 // Returns the completion value of the module, or a promise while the graph awaits.
 ant_value_t esm_evaluate(ant_t *js, esm_module_t *mod, ant_value_t require_module) {
+  if (mod->cycle_root && mod->cycle_root->failed) return throw_cached_error(js, mod->cycle_root);
   esm_evaluation_t evaluation = { .require_module = require_module, .id = ++js->modules.state->graph_visit };
 
   GC_ROOT_SCOPE(mark, js);
@@ -308,7 +390,7 @@ ant_value_t esm_evaluate(ant_t *js, esm_module_t *mod, ant_value_t require_modul
     if (evaluation.stack.count) {
       ant_value_t error = js_take_thrown(js, result);
       GC_ROOT_PIN(js, error);
-      for (int i = 0; i < evaluation.stack.count; i++) module_fail(evaluation.stack.items[i], error);
+      for (int i = 0; i < evaluation.stack.count; i++) esm_fail_module(evaluation.stack.items[i], error);
       result = js_throw(js, error);
     }
     free(evaluation.stack.items);
