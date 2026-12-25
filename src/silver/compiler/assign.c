@@ -318,6 +318,54 @@ static bool reject_call_target(sv_compiler_t *c, sv_ast_t *target) {
   return true;
 }
 
+static bool is_logical_assign(uint8_t op) {
+  return op == TOK_LOR_ASSIGN || op == TOK_LAND_ASSIGN || op == TOK_NULLISH_ASSIGN;
+}
+
+bool compile_var_ref_assign(sv_compiler_t *c, sv_ast_t *target, sv_ast_t *value, uint8_t op, bool keep) {
+  if (target->type != N_IDENT) return false;
+  const char *name = ast_str(target);
+  uint32_t len = ast_len(target);
+  if (!emit_var_ref(c, name, len, value)) return false;
+
+  bool logical = is_logical_assign(op);
+  int skip = -1;
+  if (op != TOK_ASSIGN) emit_var_ref_get(c, name, len);
+  if (logical) {
+    skip = emit_jump(c,
+      op == TOK_LOR_ASSIGN ? OP_JMP_TRUE_PEEK :
+      op == TOK_LAND_ASSIGN ? OP_JMP_FALSE_PEEK : OP_JMP_NOT_NULLISH);
+    emit_op(c, OP_POP);
+  }
+
+  if ((logical || op == TOK_ASSIGN) && !(target->flags & FN_PAREN)) compile_expr_with_inferred_name(c, value, name, len);
+  else compile_expr(c, value);
+  if (op != TOK_ASSIGN && !logical) emit_compound_assign_op(c, op);
+  emit_var_ref_set(c, name, len, keep);
+
+  if (logical) {
+    int end = emit_jump(c, OP_JMP);
+    patch_jump(c, skip);
+    emit_op(c, OP_NIP);
+    patch_jump(c, end);
+  }
+  return true;
+}
+
+static bool compile_var_ref_update(sv_compiler_t *c, sv_ast_t *target, bool prefix, bool is_inc) {
+  if (target->type != N_IDENT || !emit_var_ref(c, ast_str(target), ast_len(target), NULL)) return false;
+  emit_var_ref_get(c, ast_str(target), ast_len(target));
+
+  if (prefix) emit_op(c, is_inc ? OP_INC : OP_DEC);
+  else {
+    emit_op(c, is_inc ? OP_POST_INC : OP_POST_DEC);
+    emit_op(c, OP_SWAP_UNDER);
+  }
+
+  emit_var_ref_set(c, ast_str(target), ast_len(target), prefix);
+  return true;
+}
+
 void compile_update(sv_compiler_t *c, sv_ast_t *node) {
   bool prefix = (node->flags & 1);
   bool is_inc = (node->op == TOK_POSTINC);
@@ -328,6 +376,8 @@ void compile_update(sv_compiler_t *c, sv_ast_t *node) {
     return;
   }
   if (reject_call_target(c, target)) return;
+
+  if (compile_var_ref_update(c, target, prefix, is_inc)) return;
 
   if (target->type == N_IDENT) {
     emit_get_var(c, ast_str(target), ast_len(target));
@@ -417,6 +467,8 @@ void compile_assign(sv_compiler_t *c, sv_ast_t *node) {
     if (c->is_strict) emit_throw_type_error(c, message, sizeof(message) - 1);
     return;
   }
+
+  if (compile_var_ref_assign(c, target, ast_right(node), op, true)) return;
 
   self_append_match_t append;
   bool can_append_builder = match_self_append_local(c, node, &append);
@@ -697,6 +749,7 @@ static bool lhs_operand_stable(sv_compiler_t *c, sv_ast_t *node) {
 }
 
 bool lhs_ref_stable(sv_compiler_t *c, sv_ast_t *target) {
+  if (target && target->type == N_IDENT) return !local_with_shadowed(c, ast_str(target), ast_len(target));
   if (!target || target->type != N_MEMBER || is_super_member(target)) return true;
   if (!lhs_operand_stable(c, ast_left(target))) return false;
   return !(target->flags & 1) || lhs_operand_stable(c, ast_right(target));
@@ -712,6 +765,12 @@ static int compile_lhs_operand(sv_compiler_t *c, sv_ast_t *node, bool pinned) {
 
 sv_lhs_ref_t compile_lhs_ref(sv_compiler_t *c, sv_ast_t *target, bool pinned) {
   sv_lhs_ref_t ref = { -1, -1, false };
+  if (target && target->type == N_IDENT && emit_var_ref(c, ast_str(target), ast_len(target), NULL)) {
+    ref.active = true;
+    ref.object = add_local(c, "", 0, false, c->scope_depth);
+    emit_put_local(c, ref.object);
+    return ref;
+  }
   if (!target || target->type != N_MEMBER || is_super_member(target)) return ref;
   if (!pinned && lhs_ref_stable(c, target)) return ref;
 
@@ -727,6 +786,13 @@ static void emit_lhs_operand(sv_compiler_t *c, sv_ast_t *node, int local) {
 }
 
 void compile_lhs_ref_set(sv_compiler_t *c, sv_ast_t *target, sv_lhs_ref_t ref) {
+  if (target->type == N_IDENT) {
+    emit_get_local(c, ref.object);
+    emit_op(c, OP_SWAP);
+    emit_var_ref_set(c, ast_str(target), ast_len(target), false);
+    return;
+  }
+
   emit_lhs_operand(c, ast_left(target), ref.object);
   if (target->flags & 1) {
     emit_lhs_operand(c, ast_right(target), ref.key);

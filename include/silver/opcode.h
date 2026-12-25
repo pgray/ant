@@ -271,6 +271,10 @@ OP_DEF(  WITH_TRY_GET,      9,   1,   1, atom_label)
 OP_DEF(  WITH_TRY_CALL,     9,   1,   2, atom_label)
 OP_DEF(  WITH_TRY_PUT,      9,   2,   1, atom_label)
 OP_DEF(  WITH_TRY_DEL,      9,   1,   1, atom_label)
+OP_DEF(  WITH_TRY_REF,      9,   1,   1, atom_label) /* obj -> obj, jump if it binds the name */
+OP_DEF(  ENV_REF,           5,   0,   1, atom)       /* -> eval env that binds the name, null for the global one */
+OP_DEF(  REF_TRY_GET,       9,   1,   2, atom_label) /* base -> base value, jump unless base is undefined */
+OP_DEF(  REF_TRY_PUT,       9,   2,   1, atom_label) /* base value -> value, jump unless base is undefined */
 
 OP_DEF(  SPECIAL_OBJ,       2,   0,   1, u8)        /* arguments, new.target, super, module import, arguments.length */
 OP_DEF(  EMPTY,             1,   0,   1, none)      /* push T_EMPTY (array hole) */
@@ -533,6 +537,10 @@ OP_FLAG(WITH_TRY_GET          , SV_OPF_OPT_NO_GENERIC)
 OP_FLAG(WITH_TRY_CALL         , SV_OPF_OPT_NO_GENERIC)
 OP_FLAG(WITH_TRY_PUT          , SV_OPF_OPT_NO_GENERIC)
 OP_FLAG(WITH_TRY_DEL          , SV_OPF_OPT_NO_GENERIC)
+OP_FLAG(WITH_TRY_REF          , SV_OPF_OPT_NO_GENERIC)
+OP_FLAG(ENV_REF               , SV_OPF_OPT_NO_GENERIC)
+OP_FLAG(REF_TRY_GET           , SV_OPF_OPT_NO_GENERIC)
+OP_FLAG(REF_TRY_PUT           , SV_OPF_OPT_NO_GENERIC)
 OP_FLAG(INIT_EVAL_ENV         , SV_OPF_OPT_NO_GENERIC)
 OP_FLAG(CLOSURE_EVAL          , SV_OPF_OPT_NO_GENERIC)
 OP_FLAG(PUT_EVAL_FUNCTION     , SV_OPF_OPT_NO_GENERIC)

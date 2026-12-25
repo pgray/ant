@@ -414,6 +414,41 @@ static inline sv_with_fast_t sv_with_find_fast(ant_t *js, ant_value_t obj, const
   return SV_WITH_SLOW;
 }
 
+static __attribute__((noinline, cold)) ant_value_t sv_ref_unresolvable(ant_t *js, const sv_atom_t *a) {
+  return js_mkerr_typed(js, JS_ERR_REFERENCE, "'%.*s' is not defined", (int)a->len, a->str);
+}
+
+// an object environment looks the binding up again before it reads or writes it
+static inline ant_value_t sv_with_binding_get(ant_t *js, ant_value_t obj, const sv_atom_t *a, ant_value_t *value) {
+  sv_with_fast_t fast = sv_with_find_fast(js, obj, a, value);
+  if (fast == SV_WITH_FOUND) return Ant_Value_Undefined;
+
+  if (fast == SV_WITH_SLOW) {
+    ant_value_t has = do_in(js, js_mkstr(js, a->str, a->len), obj);
+    if (is_err(has)) return has;
+    if (js_truthy(js, has)) {
+      *value = js_getprop_fallback_len(js, obj, a->str, a->len);
+      return is_err(*value) ? *value : Ant_Value_Undefined;
+    }
+  }
+
+  *value = Ant_Value_Undefined;
+  return sv_vm_is_strict(js->vm) ? sv_ref_unresolvable(js, a) : Ant_Value_Undefined;
+}
+
+static inline ant_value_t sv_with_binding_put(ant_t *js, ant_value_t obj, const sv_atom_t *a, ant_value_t value) {
+  ant_value_t current;
+  sv_with_fast_t fast = sv_with_find_fast(js, obj, a, &current);
+
+  if (fast != SV_WITH_FOUND) {
+    ant_value_t has = fast == SV_WITH_SLOW ? do_in(js, js_mkstr(js, a->str, a->len), obj) : Ant_Value_False;
+    if (is_err(has)) return has;
+    if (!js_truthy(js, has) && sv_vm_is_strict(js->vm)) return sv_ref_unresolvable(js, a);
+  }
+
+  return setprop_interned(js, obj, a->str, a->len, value);
+}
+
 static inline ant_value_t sv_with_lookup(
   ant_t *js, ant_value_t obj, const sv_atom_t *a,
   bool want_value, ant_value_t *value, bool *taken
@@ -432,21 +467,16 @@ static inline ant_value_t sv_with_lookup(
     if (is_err(has) || !js_truthy(js, has)) return has;
   }
 
-  GC_ROOT_SAVE(root_mark, js);
-  if (fast == SV_WITH_FOUND) GC_ROOT_PIN(js, *value);
-
   ant_value_t error = Ant_Value_Undefined;
   bool abrupt = false;
   bool unscopable = sv_with_binding_is_unscopable(js, obj, a, &error, &abrupt);
-  
-  GC_ROOT_RESTORE(js, root_mark);
 
   if (abrupt) return error;
   if (unscopable) return Ant_Value_Undefined;
 
-  if (fast == SV_WITH_SLOW && want_value) {
-    *value = js_getprop_fallback_len(js, obj, a->str, a->len);
-    if (is_err(*value)) return *value;
+  if (want_value) {
+    ant_value_t read = sv_with_binding_get(js, obj, a, value);
+    if (is_err(read)) return read;
   }
 
   *taken = true;
@@ -486,7 +516,7 @@ static inline ant_value_t sv_op_with_try_put(sv_vm_t *vm, ant_t *js, sv_func_t *
   if (is_err(checked)) return checked;
 
   if (*taken) {
-    ant_value_t stored = setprop_interned(js, obj, a->str, a->len, vm->stack[vm->sp - 2]);
+    ant_value_t stored = sv_with_binding_put(js, obj, a, vm->stack[vm->sp - 2]);
     if (is_err(stored)) return stored;
   }
   

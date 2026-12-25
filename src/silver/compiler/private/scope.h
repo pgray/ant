@@ -21,6 +21,10 @@ void emit_get_var(sv_compiler_t *c, const char *name, uint32_t len);
 void emit_get_var_plain(sv_compiler_t *c, const char *name, uint32_t len);
 void emit_get_var_typeof(sv_compiler_t *c, const char *name, uint32_t len);
 void emit_set_var(sv_compiler_t *c, const char *name, uint32_t len, bool keep);
+
+bool emit_var_ref(sv_compiler_t *c, const char *name, uint32_t len, const sv_ast_t *value);
+void emit_var_ref_get(sv_compiler_t *c, const char *name, uint32_t len);
+void emit_var_ref_set(sv_compiler_t *c, const char *name, uint32_t len, bool keep);
 void emit_export_writes_from_stack(sv_compiler_t *c, const sv_export_name_t *exports);
 void emit_put_local_typed(sv_compiler_t *c, int local_idx, uint8_t type, int dep_base);
 int emit_with_try(sv_compiler_t *c, sv_op_t op, const sv_with_ref_t *ref, const char *name, uint32_t len);

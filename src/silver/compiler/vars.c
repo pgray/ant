@@ -637,6 +637,57 @@ void emit_set_var(sv_compiler_t *c, const char *name, uint32_t len, bool keep) {
   patch_jump(c, done);
 }
 
+// Resolves an assignment target before its value is computed, when that could
+// change what the name refers to: the base stays on the stack until it is used.
+bool emit_var_ref(sv_compiler_t *c, const char *name, uint32_t len, const sv_ast_t *value) {
+  if (is_ident_str(name, len, "super", 5) || spilled_const_assignment(c, name, len)) return false;
+
+  sv_with_refs_t shadows = {0};
+  with_shadows(c, name, len, &shadows);
+
+  // spilled variables live in an implicit scope object that never loses them
+  bool rebindable = false;
+  for (int i = 0; i < shadows.count; i++) rebindable |= !shadows.refs[i].implicit;
+
+  bool redeclarable = value && !c->is_strict &&
+    (c->owns_eval_env || sv_compile_mode_is_eval(c->mode)) &&
+    !is_ident_str(name, len, "arguments", 9) &&
+    resolve_local(c, name, len) == -1 && resolve_upvalue(c, name, len) == -1 &&
+    ast_has_own_eval(c, value);
+  if (!rebindable && !redeclarable) {
+    free(shadows.refs);
+    return false;
+  }
+
+  sv_patch_list_t found = {0};
+  emit_with_tries(c, &shadows, OP_WITH_TRY_REF, name, len, 1, &found);
+  if (redeclarable) emit_atom_op(c, OP_ENV_REF, name, len);
+  else emit_op(c, OP_UNDEF);
+  patch_list_resolve(c, &found);
+  return true;
+}
+
+static int emit_ref_try(sv_compiler_t *c, sv_op_t op, const char *name, uint32_t len) {
+  emit_atom_op(c, op, name, len);
+  int jump = c->code_len;
+  emit_i32(c, 0);
+  return jump;
+}
+
+void emit_var_ref_get(sv_compiler_t *c, const char *name, uint32_t len) {
+  int found = emit_ref_try(c, OP_REF_TRY_GET, name, len);
+  emit_op(c, OP_POP);
+  emit_get_var_plain(c, name, len);
+  patch_jump(c, found);
+}
+
+void emit_var_ref_set(sv_compiler_t *c, const char *name, uint32_t len, bool keep) {
+  int stored = emit_ref_try(c, OP_REF_TRY_PUT, name, len);
+  emit_set_var_plain(c, name, len, true);
+  patch_jump(c, stored);
+  if (!keep) emit_op(c, OP_POP);
+}
+
 void emit_put_local_typed(sv_compiler_t *c, int local_idx, uint8_t type, int dep_base) {
   int slot = local_idx - c->param_locals;
   if (slot <= 255) { emit_op(c, OP_PUT_LOCAL8); emit(c, (uint8_t)slot); }

@@ -50,6 +50,7 @@
 #include "ops/using.h"
 #include "ops/objects.h"
 #include "ops/coercion.h"
+#include "ops/references.h"
 // IWYU pragma: end_keep
 #undef SV_OPS_IMPLEMENTATION
 

@@ -175,8 +175,8 @@ const cases = [
   ["var o = { x: 1 }; with (o) { var r = eval?.(S('typeof x')) } return r", "\"undefined\""],
   ["function* g() { var o = { x: 1 }; with (o) { yield eval(S('x')); x = 2; yield eval(S('x')) } } return [...g()]", "[1,2]"],
   ["var o = { x: 1 }; with (o) { var r = eval(S('var a = x; var b = a + 1; a + b')) } return [r, typeof a, 'a' in o]", "[3,\"number\",false]"],
-  ["var log = []; var o = new Proxy({ x: 1 }, { has(t, k) { if (typeof k === 'string') log.push('has ' + k); return k in t }, get(t, k) { if (typeof k === 'string') log.push('get ' + k); return t[k] } }); with (o) { eval(S('x')) } return log", "[\"has eval\",\"has S\",\"has x\",\"get x\"]"],
-  ["var log = []; var o = new Proxy({ x: 1 }, { has(t, k) { if (typeof k === 'string') log.push('has ' + k); return k in t }, set(t, k, v) { log.push('set ' + k); t[k] = v; return true } }); with (o) { eval(S('x = 2')) } return log", "[\"has eval\",\"has S\",\"has x\",\"set x\"]"],
+  ["var log = []; var o = new Proxy({ x: 1 }, { has(t, k) { if (typeof k === 'string') log.push('has ' + k); return k in t }, get(t, k) { if (typeof k === 'string') log.push('get ' + k); return t[k] } }); with (o) { eval(S('x')) } return log", "[\"has eval\",\"has S\",\"has x\",\"has x\",\"get x\"]"],
+  ["var log = []; var o = new Proxy({ x: 1 }, { has(t, k) { if (typeof k === 'string') log.push('has ' + k); return k in t }, set(t, k, v) { log.push('set ' + k); t[k] = v; return true } }); with (o) { eval(S('x = 2')) } return log", "[\"has eval\",\"has S\",\"has x\",\"has x\",\"set x\"]"],
 ];
 
 for (const [src, expected] of cases) assert.strictEqual(outcome(src), expected, src);

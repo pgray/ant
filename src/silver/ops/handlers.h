@@ -1957,7 +1957,15 @@ L_WITH_TRY_GET:  WITH_TRY(OP_WITH_TRY_GET, sv_op_with_try_get)
 L_WITH_TRY_CALL: WITH_TRY(OP_WITH_TRY_CALL, sv_op_with_try_call)
 L_WITH_TRY_PUT:  WITH_TRY(OP_WITH_TRY_PUT, sv_op_with_try_put)
 L_WITH_TRY_DEL:  WITH_TRY(OP_WITH_TRY_DEL, sv_op_with_try_del)
+L_WITH_TRY_REF:  WITH_TRY(OP_WITH_TRY_REF, sv_op_with_try_ref)
+L_REF_TRY_GET:   WITH_TRY(OP_REF_TRY_GET, sv_op_ref_try_get)
+L_REF_TRY_PUT:   WITH_TRY(OP_REF_TRY_PUT, sv_op_ref_try_put)
 #undef WITH_TRY
+
+L_ENV_REF: {
+  sv_op_env_ref(vm, js, frame, func, ip);
+  NEXT(OP_ENV_REF);
+}
 
 L_SPECIAL_OBJ: {
   VM_CHECK(sv_op_special_obj(vm, js, frame, ip));

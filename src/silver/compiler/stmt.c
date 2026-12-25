@@ -581,7 +581,7 @@ void compile_var_decl(sv_compiler_t *c, sv_ast_t *node) {
       else emit_op(c, OP_UNDEF);
       emit_atom_op(c, OP_INIT_GLOBAL_LEX, ast_str(target), ast_len(target));
     } else if (kind == SV_VAR_VAR) {
-      if (ast_right(decl)) {
+      if (ast_right(decl) && !compile_var_ref_assign(c, target, ast_right(decl), TOK_ASSIGN, false)) {
         if (target->type == N_IDENT)
           compile_expr_with_inferred_name(c, ast_right(decl), ast_str(target), ast_len(target));
         else compile_expr(c, ast_right(decl));

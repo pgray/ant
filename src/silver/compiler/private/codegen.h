@@ -76,6 +76,7 @@ typedef struct {
 
 bool lhs_ref_stable(sv_compiler_t *c, sv_ast_t *target);
 sv_lhs_ref_t compile_lhs_ref(sv_compiler_t *c, sv_ast_t *target, bool pinned);
+bool compile_var_ref_assign(sv_compiler_t *c, sv_ast_t *target, sv_ast_t *value, uint8_t op, bool keep);
 void compile_lhs_ref_set(sv_compiler_t *c, sv_ast_t *target, sv_lhs_ref_t ref);
 bool class_method_needs_home(const sv_ast_t *method);
 bool derived_return_needs_check(const sv_compiler_t *c);
