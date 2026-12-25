@@ -29,6 +29,7 @@
 #include "modules/url.h"
 #include "modules/blob.h"
 #include "modules/buffer.h"
+#include "modules/domexception.h"
 #include "modules/events.h"
 #include "modules/websocket.h"
 
@@ -827,16 +828,23 @@ static ant_value_t js_websocket_send(ant_params_t) {
   bool binary = false;
 
   if (!ws) return js_mkerr_typed(js, JS_ERR_TYPE, "Invalid WebSocket");
-  if (ws->ready_state != WS_OPEN) return js_mkerr_typed(js, JS_ERR_TYPE, "WebSocket is not open");
+  if (ws->ready_state == WS_CONNECTING)
+    return js_throw(js, make_dom_exception(js, "Sent before connected.", "InvalidStateError"));
   if (nargs < 1) return Ant_Value_Undefined;
   binary = buffer_source_get_bytes(js, args[0], &bytes, &len);
   if (!binary && !websocket_bytes_from_value(js, args[0], &bytes, &len, &keepalive))
     return js_mkerr_typed(js, JS_ERR_TYPE, "Invalid WebSocket message");
+  if (ws->ready_state != WS_OPEN) return Ant_Value_Undefined;
 
   if (ws->is_client) {
     int rc = websocket_client_write_frame(ws, binary ? ANT_WS_OPCODE_BINARY : ANT_WS_OPCODE_TEXT, bytes, len, websocket_write_cb);
-    if (rc != 0) return js_mkerr_typed(js, JS_ERR_TYPE, "%s", uv_strerror(rc));
-    ant_inspector_websocket_frame_sent(ws->inspector_request_id, bytes, len, binary);
+    if (rc == UV_ENOMEM) return Ant_Error_CreateOutOfMemory(js);
+    if (rc == 0) ant_inspector_websocket_frame_sent(ws->inspector_request_id, bytes, len, binary);
+    else {
+      ws->ready_state = WS_CLOSING;
+      websocket_sync_state(js, ws);
+      websocket_close_client(ws);
+    }
     return Ant_Value_Undefined;
   }
 
@@ -860,7 +868,7 @@ static ant_value_t js_websocket_send(ant_params_t) {
     free(compressed);
     if (!frame) return Ant_Error_CreateOutOfMemory(js);
     int rc = ant_conn_write(ws->server_conn, (char *)frame, frame_len, NULL, NULL);
-    if (rc != 0) return js_mkerr_typed(js, JS_ERR_TYPE, "%s", uv_strerror(rc));
+    if (rc == UV_ENOMEM) return Ant_Error_CreateOutOfMemory(js);
   }
   return Ant_Value_Undefined;
 }

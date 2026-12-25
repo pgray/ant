@@ -69,9 +69,7 @@ async function main() {
 
   // A broadcast that reaches peers whose disconnect was read in the same turn.
   onMessage = (_, event) => {
-    for (const socket of members) {
-      try { socket.send(event.data); } catch {}
-    }
+    for (const socket of members) socket.send(event.data);
   };
 
   const gone = [await connect(), await connect(), await connect()];

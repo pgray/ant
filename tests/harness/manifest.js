@@ -914,6 +914,7 @@ export function targets() {
     'test_websocket_close_during_connect.cjs',
     'test_web_worker.mjs',
     'test_websocket_handlers.cjs',
+    'test_websocket_send_states.cjs',
     'test_websocket_server_closing_writes.cjs',
     'test_websocket_server_frames.cjs',
     'test_websocket_server_unopened.cjs',
