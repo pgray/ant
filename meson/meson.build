@@ -95,6 +95,13 @@ pgo_compiler_supported = (
   (pgo_cpp_id == 'clang' or pgo_cpp_id == 'appleclang' or pgo_cpp_id == 'apple-clang')
 )
 
+# A profile written by a newer LLVM than the compiler's fails every compile.
+pgo_profile_readable = not pgo.disabled() and pgo_profile_exists and pgo_compiler_supported and cc.compiles(
+  'int main(void) { return 0; }',
+  args: ['-fprofile-use=' + pgo_profile],
+  name: 'reads ' + fs.name(pgo_profile),
+)
+
 pgo_auto_compatible = get_option('buildtype') == 'release' and get_option('b_sanitize') == 'none'
 pgo_use = false
 
@@ -116,9 +123,15 @@ elif pgo.enabled()
   if not pgo_compiler_supported
     error('PGO profile requested but requires Clang/Apple Clang, found c=' + pgo_c_id + ', cpp=' + pgo_cpp_id)
   endif
+  if not pgo_profile_readable
+    error('PGO profile requested but ' + pgo_c_id + ' ' + cc.version() + ' cannot read ' + pgo_profile + ' (written by a newer LLVM?)')
+  endif
   pgo_use = true
 elif pgo.auto() and pgo_profile_exists and pgo_compiler_supported and pgo_auto_compatible
-  pgo_use = true
+  pgo_use = pgo_profile_readable
+  if not pgo_use
+    warning('building without PGO: ' + pgo_c_id + ' ' + cc.version() + ' cannot read ' + pgo_profile + ' (written by a newer LLVM?)')
+  endif
 endif
 
 if pgo_use

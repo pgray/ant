@@ -473,6 +473,10 @@ builds use separate profiles, such as `ant-linux-glibc-x86_64.profdata` and
 `ant-linux-musl-aarch64.profdata`. macOS ARM64 uses
 `ant-darwin-aarch64.profdata`.
 
+Clang can only read profiles from its own LLVM release or an older one. When the
+checked-in profile is newer than your compiler (the Linux x86-64 one needs Clang
+23), configuration prints a warning and builds without PGO.
+
 Linux AArch64 builds target the portable ARMv8-A baseline and use outlined
 atomics, selecting LSE instructions at runtime when the host supports them.
 
