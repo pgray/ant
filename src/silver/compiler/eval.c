@@ -415,6 +415,7 @@ bool capture_dynamic_eval_scope(
       if (!eval_scope_builder_capture_local(c, scope, &binding_set, &c->locals[i], i)) goto capture_failed;
   }
 
+  scope->in_params = c->binding_params;
   scope->flags = eval_scope_flags(c);
   if (c->super_local >= 0) c->super_referenced = true;
   if (c->is_arrow && !eval_scope_builder_capture_keywords(c, scope, &binding_set)) goto capture_failed;

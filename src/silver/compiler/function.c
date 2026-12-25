@@ -438,6 +438,7 @@ sv_func_t *compile_function_body(
       param_bind_locals[param_bind_count++] = lb;
     }
 
+    comp.binding_params = true;
     for (int i = 0; i < ast_argc(node); i++) {
       sv_ast_t *p = ast_arg(node, i);
       int bind_lb = i < param_bind_count ? param_bind_locals[i] : comp.local_count;
@@ -497,6 +498,8 @@ sv_func_t *compile_function_body(
       }
     }
 
+    comp.binding_params = false;
+    comp.eval_scope_shareable = false;
     free(param_bind_locals);
     sv_ast_t *body = ast_body(node);
     comp.param_bind_end = comp.local_count;

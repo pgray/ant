@@ -393,6 +393,24 @@ static inline bool sv_eval_envs_bind(
   return false;
 }
 
+// parameters are declared inside the variable environment that direct evals
+// among them add to, and so is `arguments` unless the function is an arrow
+static inline bool sv_eval_state_binds_param(const sv_eval_env_state_t *state, const char *name, uint32_t len) {
+  if (!state || !state->scope || !state->scope->in_params) return false;
+  if (!state->func->is_arrow && len == 9 && memcmp(name, "arguments", 9) == 0) return true;
+
+  const sv_runtime_binding_t *binding = sv_eval_env_find_binding(state, name, len);
+  return binding && (binding->kind & SV_EVAL_BIND_KIND_MASK) != SV_EVAL_BIND_UPVALUE;
+}
+
+static inline bool sv_eval_params_bind(
+  ant_t *js, ant_value_t env, ant_value_t target, const sv_eval_decl_t *name
+) {
+  for (ant_value_t current = env; current != target; current = js_get_proto(js, current))
+    if (sv_eval_state_binds_param(sv_eval_env_state(current), name->str, name->len)) return true;
+  return false;
+}
+
 static inline bool sv_global_sandboxed(const ant_t *js) {
   return __builtin_expect(is_object_type(js->global_sandbox), 0);
 }
@@ -427,7 +445,7 @@ static inline ant_value_t sv_eval_declare_vars(
   for (uint32_t i = 0; i < metadata->eval_var_count; i++) {
     sv_eval_decl_t *name = &metadata->eval_vars[i];
     bool conflicts = sv_eval_envs_bind(js, env, target, name, SV_EVAL_BIND_LEXICAL, 0) ||
-      (global && sv_global_lexical(js, name->str));
+      (!global && sv_eval_params_bind(js, env, target, name)) || (global && sv_global_lexical(js, name->str));
     if (conflicts && !name->annex_b) return js_mkerr_typed(js, JS_ERR_SYNTAX,
       "Identifier '%.*s' has already been declared", (int)name->len, name->str);
   }
@@ -482,7 +500,7 @@ static inline ant_value_t sv_eval_store_function(
     }
 
     const sv_runtime_binding_t *binding = sv_eval_env_find_binding(state, name, len);
-    if (binding && (binding->kind & SV_EVAL_BIND_LEXICAL)) break;
+    if ((binding && (binding->kind & SV_EVAL_BIND_LEXICAL)) || sv_eval_state_binds_param(state, name, len)) break;
     if (binding && !(binding->kind & SV_EVAL_BIND_CATCH) &&
       sv_eval_env_try_put(js, current, name, len, value, &result)) break;
   }

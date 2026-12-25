@@ -251,6 +251,7 @@ typedef struct {
   int local_count;
   bool binds_arguments;
   bool binds_params;
+  bool in_params;
   sv_eval_scope_flags_t flags;
 } sv_eval_scope_builder_t;
 
@@ -296,6 +297,7 @@ typedef struct sv_compiler {
   int param_locals;
   int param_bind_end;
   bool param_split;
+  bool binding_params;
 
   sv_upval_desc_t *upval_descs;
   sv_binding_meta_t *upval_bindings;

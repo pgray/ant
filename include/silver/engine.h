@@ -624,6 +624,7 @@ typedef struct sv_eval_scope {
   uint32_t parent;
   bool binds_arguments;
   bool binds_params;
+  bool in_params;
   uint16_t eval_bits;
   sv_eval_scope_flags_t flags;
 } sv_eval_scope_t;
