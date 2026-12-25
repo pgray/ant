@@ -40,6 +40,10 @@ git -C "$work/javascript-zoo" apply "$here/harness.patch"
 mkdir -p "$work/javascript-zoo/engines/ant"
 cp "$here/prelude.js" "$work/javascript-zoo/engines/ant/prelude.js"
 
+# test262's INTERPRETING.md leaves it to the host to give `<module source>` a module with a source.
+grep -rl '<module source>' "$work/test262/test" |
+  xargs perl -pi -e 's|<module source>|data:application/wasm,%00asm%01%00%00%00|g'
+
 if [ ! -x "$work/venv/bin/python" ]; then
   python3 -m venv "$work/venv"
   "$work/venv/bin/python" -m pip install --quiet PyYAML==6.0.4

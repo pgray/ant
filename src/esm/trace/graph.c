@@ -322,6 +322,7 @@ static int trace_resolve_dep(trace_ctx_t *ctx, uint32_t parent_idx, const trace_
     trace_set_error(r, "out of memory while tracing module graph");
     return -1;
   }
+  if (dep->sink == TRACE_SINK_SOURCE && esm_is_wasm(r->modules[child].abs_path)) r->modules[child].kind = (uint8_t)ESM_MODULE_KIND_ASSET;
 
   return 0;
 }

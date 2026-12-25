@@ -15,15 +15,10 @@ static void wasm_module_finalize(ant_t *js, ant_object_t *obj) {
   js_clear_native(value, WASM_MODULE_NATIVE_TAG);
 }
 
-ant_value_t wasm_module_from_bytes(ant_t *js, ant_value_t value, ant_value_t *out_module, const char *api) {
+static ant_value_t wasm_module_compile(ant_t *js, const uint8_t *bytes, size_t len, ant_value_t *out_module, const char *api) {
   *out_module = Ant_Value_Undefined;
   if (js->codegen_blocked & ANT_CODEGEN_NO_WASM)
     return wasm_make_compile_error(js, "Wasm code generation disallowed by embedder");
-
-  const uint8_t *bytes;
-  size_t len;
-  if (!buffer_source_get_bytes(js, value, &bytes, &len))
-    return js_mkerr_typed(js, JS_ERR_TYPE, "Expected a BufferSource");
 
   sf_error_t error = {0};
   sf_module_t *module = sf_compile(bytes, len, &error);
@@ -51,6 +46,25 @@ ant_value_t wasm_module_from_bytes(ant_t *js, ant_value_t value, ant_value_t *ou
 
   *out_module = obj;
   return Ant_Value_Undefined;
+}
+
+ant_value_t wasm_module_from_bytes(ant_t *js, ant_value_t value, ant_value_t *out_module, const char *api) {
+  *out_module = Ant_Value_Undefined;
+  if (js->codegen_blocked & ANT_CODEGEN_NO_WASM)
+    return wasm_make_compile_error(js, "Wasm code generation disallowed by embedder");
+
+  const uint8_t *bytes;
+  size_t len;
+  if (!buffer_source_get_bytes(js, value, &bytes, &len))
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Expected a BufferSource");
+  return wasm_module_compile(js, bytes, len, out_module, api);
+}
+
+ant_value_t wasm_compile_source(ant_t *js, const uint8_t *bytes, size_t len, const char *name) {
+  ant_value_t module = Ant_Value_Undefined;
+  ant_value_t error = wasm_module_compile(js, bytes, len, &module, name);
+  if (vtype(module) == kTypeObject) return module;
+  return is_err(error) ? error : js_throw(js, error);
 }
 
 ant_value_t js_wasm_module_ctor(ant_params_t) {

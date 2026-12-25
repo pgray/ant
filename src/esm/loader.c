@@ -1436,6 +1436,10 @@ static inline bool esm_is_image(const char *path) {
     esm_has_suffix(path, ".webp");
 }
 
+bool esm_is_wasm(const char *path) {
+  return esm_has_suffix(path, ".wasm");
+}
+
 static inline bool esm_is_native(const char *path) {
   return esm_has_suffix(path, ".node");
 }
@@ -1610,6 +1614,7 @@ static esm_module_t *esm_allocate_module(const char *path, const char *resolved_
     .resolved_path = strdup(resolved_path),
     .namespace_obj = Ant_Value_Undefined,
     .deferred_ns = Ant_Value_Undefined,
+    .source_object = Ant_Value_Undefined,
     .default_export = Ant_Value_Undefined,
     .module_ctx = Ant_Value_Undefined,
     .error = Ant_Value_Undefined,
@@ -1705,7 +1710,8 @@ static void esm_retire_module(ant_esm_state_t *state, esm_module_t *module) {
   module->record = NULL;
   module->status = ESM_MODULE_LOADED;
   module->failed = false;
-  module->namespace_obj = module->default_export = module->module_ctx = module->error = module->promise = module->deferred_ns = Ant_Value_Undefined;
+  module->namespace_obj = module->default_export = module->module_ctx = module->error = module->promise = Ant_Value_Undefined;
+  module->deferred_ns = module->source_object = Ant_Value_Undefined;
 }
 
 void js_esm_cleanup_module_cache(ant_t *js) {
@@ -3075,6 +3081,7 @@ ant_value_t js_esm_make_file_url(ant_t *js, const char *path) {
 static void gc_mark_module(ant_t *js, const esm_module_t *mod, gc_mark_fn mark) {
   mark(js, mod->namespace_obj);
   mark(js, mod->deferred_ns);
+  mark(js, mod->source_object);
   mark(js, mod->default_export);
   mark(js, mod->module_ctx);
   mark(js, mod->error);

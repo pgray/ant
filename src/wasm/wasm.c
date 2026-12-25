@@ -55,6 +55,26 @@ static ant_value_t wasm_make_proto(ant_t *js, const char *tag) {
   return proto;
 }
 
+static ant_value_t wasm_abstract_source_ctor(ant_params_t) {
+  return js_mkerr_typed(js, JS_ERR_TYPE, "Abstract class AbstractModuleSource not directly constructable");
+}
+
+static ant_value_t wasm_abstract_source_tag(ant_params_t) {
+  return js_check_brand(call_this, BRAND_WASM_MODULE) ? Ant_String_FromLiteral(js, "WebAssembly.Module") : Ant_Value_Undefined;
+}
+
+// %AbstractModuleSource%, which every module source object inherits from.
+static void wasm_inherit_abstract_source(ant_t *js, ant_value_t module_ctor) {
+  GC_ROOT_SCOPE(mark, js);
+  ant_value_t proto = Ant_Object_Create(js);
+  GC_ROOT_PIN(js, proto);
+  ant_value_t ctor = Ant_Function_CreateIntrinsicConstructor(js, wasm_abstract_source_ctor, proto, "AbstractModuleSource", 0);
+  GC_ROOT_PIN(js, ctor);
+  js_set_sym_getter_desc(js, proto, js->sym.toStringTag_sym, Ant_Function_Create(wasm_abstract_source_tag), JS_DESC_C);
+  js_set_proto_init(js->builtins.wasm_module_proto, proto);
+  js_set_proto_init(js_func_obj(module_ctor), ctor);
+}
+
 void init_wasm_module(ant_t *js) {
   ant_value_t ns = Ant_Object_Create(js);
   js_set_tostringtag(js, ns, Ant_String_FromLiteral(js, "WebAssembly"));
@@ -92,6 +112,8 @@ void init_wasm_module(ant_t *js) {
   ant_value_t table_ctor = Ant_Function_CreateIntrinsicConstructor(js, js_wasm_table_ctor, js->builtins.wasm_table_proto, "Table", 1);
   ant_value_t tag_ctor = Ant_Function_CreateIntrinsicConstructor(js, js_wasm_tag_ctor, js->builtins.wasm_tag_proto, "Tag", 1);
   ant_value_t exception_ctor = Ant_Function_CreateIntrinsicConstructor(js, js_wasm_exception_ctor, js->builtins.wasm_exception_proto, "Exception", 2);
+
+  wasm_inherit_abstract_source(js, module_ctor);
 
   ant_value_t compile_error_ctor = Ant_Error_CreateConstructor(js, "CompileError", &js->builtins.wasm_compileerror_proto);
   ant_value_t link_error_ctor = Ant_Error_CreateConstructor(js, "LinkError", &js->builtins.wasm_linkerror_proto);

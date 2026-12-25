@@ -8,12 +8,13 @@
 #include "gc/roots.h"
 #include "internal.h"
 #include "silver/engine.h"
+#include "vfs_bundle.h"
+#include "wasm/wasm.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-// No module has a source representation yet, so there is only the specified failure to report.
-ant_value_t esm_load_module_source(ant_t *js, const esm_module_t *mod, const char *specifier) {
+static ant_value_t source_missing_error(ant_t *js, const esm_module_t *mod, const char *specifier) {
   GC_ROOT_SCOPE(mark, js);
   ant_value_t props = Ant_Object_CreateBare(js);
   GC_ROOT_PIN(js, props);
@@ -27,6 +28,56 @@ ant_value_t esm_load_module_source(ant_t *js, const esm_module_t *mod, const cha
   );
   free(url);
   return error;
+}
+
+static bool is_wasm_data_url(const char *url) {
+  static constexpr char mime[] = "data:application/wasm";
+  return strncasecmp(url, mime, sizeof(mime) - 1) == 0 && (url[sizeof(mime) - 1] == ',' || url[sizeof(mime) - 1] == ';');
+}
+
+static ant_value_t compile_wasm(ant_t *js, const esm_module_t *mod, const void *bytes, size_t len) {
+  return wasm_compile_source(js, bytes, len, mod->resolved_path);
+}
+
+static ant_value_t load_wasm(ant_t *js, const esm_module_t *mod) {
+  const char *path = mod->resolved_path;
+  if (mod->embedded_code) return compile_wasm(js, mod, mod->embedded_code, mod->embedded_code_len);
+
+  const ant_bundle_t *bundle = js_esm_bundle(js);
+  const ant_bundle_module_t *asset = bundle ? ant_bundle_get(bundle, path) : NULL;
+  if (asset) return compile_wasm(js, mod, asset->data, (size_t)asset->data_len);
+
+  if (js->modules.sealed) return source_missing_error(js, mod, path);
+
+  esm_file_data_t file = {0};
+  if (esm_is_data_url(path)) {
+    file.data = esm_parse_data_url(path, &file.size);
+    if (!file.data) return js_mkerr(js, "Cannot parse data URL module");
+  } else if (esm_is_url(path)) {
+    char *reason = NULL;
+    file.data = esm_fetch_url(js, path, &file.size, &reason);
+    ant_value_t error = file.data ? Ant_Value_Undefined : js_mkerr(js, "Cannot fetch module %s: %s", path, reason ? reason : "unknown error");
+    free(reason);
+    if (is_err(error)) return error;
+  } else {
+    ant_value_t error = esm_read_file(js, path, "module", &file);
+    if (is_err(error)) return error;
+  }
+
+  ant_value_t module = compile_wasm(js, mod, file.data, file.size);
+  free(file.data);
+  return module;
+}
+
+// Only WebAssembly has a source representation, the module that `new WebAssembly.Module()` gives.
+ant_value_t esm_load_module_source(ant_t *js, esm_module_t *mod, const char *specifier) {
+  if (!mod || (!esm_is_wasm(mod->resolved_path) && !is_wasm_data_url(mod->resolved_path)))
+    return source_missing_error(js, mod, specifier);
+  if (vtype(mod->source_object) != kTypeUndefined) return mod->source_object;
+
+  ant_value_t module = load_wasm(js, mod);
+  if (!is_err(module)) mod->source_object = module;
+  return module;
 }
 
 static const char *const deferred_traps[] = {
@@ -120,6 +171,7 @@ static ant_value_t make_deferred_namespace(ant_t *js, esm_module_t *mod) {
 
 ant_value_t esm_phase_object(ant_t *js, esm_module_t *mod, esm_phase_t phase) {
   if (phase == ESM_PHASE_EVALUATION) return mod->namespace_obj;
+  if (phase == ESM_PHASE_SOURCE) return mod->source_object;
   if (vtype(mod->deferred_ns) == kTypeUndefined) mod->deferred_ns = make_deferred_namespace(js, mod);
   return mod->deferred_ns;
 }

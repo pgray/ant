@@ -45,6 +45,7 @@ typedef struct esm_module {
   
   ant_value_t namespace_obj;
   ant_value_t deferred_ns;
+  ant_value_t source_object;
   ant_value_t default_export;
   ant_value_t module_ctx;
   ant_value_t error;
@@ -97,6 +98,7 @@ typedef struct {
 } esm_builtin_t;
 
 bool esm_hooks_present(ant_t *js);
+bool esm_is_wasm(const char *path);
 bool esm_is_json(const char *path);
 bool esm_require_builtin_cacheable(ant_t *js);
 
@@ -139,7 +141,7 @@ ant_value_t esm_read_file(
 ant_value_t esm_load_module(ant_t *js, esm_module_t *mod, ant_value_t require_module);
 void esm_finish_namespace(ant_t *js, esm_module_t *mod);
 ant_value_t esm_make_namespace_object(ant_t *js, const char *tag);
-ant_value_t esm_load_module_source(ant_t *js, const esm_module_t *mod, const char *specifier);
+ant_value_t esm_load_module_source(ant_t *js, esm_module_t *mod, const char *specifier);
 ant_value_t esm_phase_object(ant_t *js, esm_module_t *mod, esm_phase_t phase);
 
 ant_value_t esm_obtain_module(

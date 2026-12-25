@@ -71,7 +71,7 @@ static void scan_push_dep(trace_ctx_t *ctx, trace_sink_t sink, const char *spec,
     .offset = offset,
     .sink = sink,
     .is_require = sink == TRACE_SINK_REQUIRE || sink == TRACE_SINK_RESOLVE,
-    .lenient = sink != TRACE_SINK_STATIC && sink != TRACE_SINK_IMPORT && sink != TRACE_SINK_REQUIRE,
+    .lenient = sink != TRACE_SINK_STATIC && sink != TRACE_SINK_IMPORT && sink != TRACE_SINK_SOURCE && sink != TRACE_SINK_REQUIRE,
     .optional = ctx->try_depth > 0,
     .edge = edge,
   };
@@ -94,6 +94,7 @@ static const char *scan_sink_label(trace_sink_t sink) {
   switch (sink) {
   case TRACE_SINK_REQUIRE: return "require() with a non-constant specifier";
   case TRACE_SINK_IMPORT: return "import() with a non-constant specifier";
+  case TRACE_SINK_SOURCE: return "import.source() with a non-constant specifier";
   case TRACE_SINK_WORKER: return "new Worker() with a non-constant path";
   case TRACE_SINK_FORK: return "child_process.fork() with a non-constant path";
   default: return NULL;
@@ -123,7 +124,7 @@ static bool scan_try_native(trace_ctx_t *ctx) {
 }
 
 static void scan_sink(trace_ctx_t *ctx, trace_sink_t sink, trace_value_t value, const sv_ast_t *arg, uint32_t offset) {
-  bool loader = sink == TRACE_SINK_REQUIRE || sink == TRACE_SINK_RESOLVE || sink == TRACE_SINK_IMPORT;
+  bool loader = sink == TRACE_SINK_REQUIRE || sink == TRACE_SINK_RESOLVE || sink == TRACE_SINK_IMPORT || sink == TRACE_SINK_SOURCE;
   bool resolved = value.kind == TRACE_VALUE_STRING || value.kind == TRACE_VALUE_URL;
   bool native = false;
   bool unresolved = !resolved || value.partial;
@@ -372,11 +373,11 @@ static void scan_class(trace_ctx_t *ctx, const sv_ast_t *node) {
   }
 }
 
-static void scan_static_source(trace_ctx_t *ctx, const sv_ast_t *source, uint32_t offset) {
+static void scan_static_source(trace_ctx_t *ctx, trace_sink_t sink, const sv_ast_t *source, uint32_t offset) {
   if (source && source->type == N_STRING && ast_str(source)) {
     trace_value_t literal = trace_string(ctx, ast_str(source), ast_len(source));
     const char *text;
-    if (trace_value_exact(&literal, &text)) scan_push_dep(ctx, TRACE_SINK_STATIC, text, offset, true);
+    if (trace_value_exact(&literal, &text)) scan_push_dep(ctx, sink, text, offset, true);
   }
 }
 
@@ -431,14 +432,17 @@ static void scan_node(trace_ctx_t *ctx, const sv_ast_t *node) {
     trace_scope_pop(ctx);
     return;
   case N_IMPORT_DECL:
-    scan_static_source(ctx, ast_right(node), node->src_off);
+    scan_static_source(ctx, node->flags & IMPORT_SOURCE ? TRACE_SINK_SOURCE : TRACE_SINK_STATIC, ast_right(node), node->src_off);
     return;
   case N_EXPORT:
-    if (node->flags & EX_FROM) scan_static_source(ctx, ast_right(node), node->src_off);
+    if (node->flags & EX_FROM) scan_static_source(ctx, TRACE_SINK_STATIC, ast_right(node), node->src_off);
     scan_node(ctx, ast_left(node));
     return;
   case N_IMPORT:
-    if (ast_right(node)) scan_sink(ctx, TRACE_SINK_IMPORT, trace_eval(ctx, ast_right(node)), ast_right(node), node->src_off);
+    if (ast_right(node)) scan_sink(
+      ctx, node->flags & IMPORT_SOURCE ? TRACE_SINK_SOURCE : TRACE_SINK_IMPORT,
+      trace_eval(ctx, ast_right(node)), ast_right(node), node->src_off
+    );
     scan_children(ctx, node);
     return;
   case N_CALL:

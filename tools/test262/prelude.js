@@ -2,6 +2,7 @@ var print = console.log.bind(console);
 
 globalThis.$262 = {
   global: globalThis,
+  AbstractModuleSource: Object.getPrototypeOf(WebAssembly.Module),
 
   gc() {
     if (typeof globalThis.gc === "function") return globalThis.gc();
