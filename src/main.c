@@ -8,6 +8,7 @@
 #include <crprintf.h>
 
 #include "ant.h"
+#include "asan_options.h" // IWYU pragma: keep
 #include "crash.h"
 #include "bootstrap.h"
 #include "repl.h"

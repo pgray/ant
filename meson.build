@@ -194,6 +194,9 @@ link_args = []
 if get_option('static_link')
   link_args += ['-static']
 endif
+if host_machine.system() == 'darwin' and get_option('b_sanitize').contains('address')
+  link_args += ['-Wl,-exported_symbol,___asan_default_options']
+endif
 
 ant_link_args = link_args
 if host_machine.system() == 'windows'

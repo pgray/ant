@@ -427,6 +427,11 @@ Then run tests against the ASan build:
 ./build/ant tests/test_gc.js
 ```
 
+ASan builds default to `detect_leaks=0:detect_stack_use_after_return=0`: Ant
+leaves its heap to process exit, and its garbage collector scans the native
+stack, which must not move to ASan's fake frames. Values you set in
+`ASAN_OPTIONS` are applied on top; keep `detect_stack_use_after_return=0`.
+
 #### Speeding up frequent rebuilds when developing
 
 If you plan to frequently rebuild Ant, installing `ccache` can greatly
