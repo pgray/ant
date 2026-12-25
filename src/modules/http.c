@@ -46,6 +46,14 @@ struct ant_http_conn {
   bool closing;
 };
 
+// outlives a request that completes while parts of its body are still being written
+typedef struct {
+  ant_http_request_t *req;
+  size_t queued;
+  size_t chunks;
+  bool full;
+} ant_http_upload_t;
+
 struct ant_http_request_s {
   uv_loop_t *loop;
   ant_http_pool_t *pool;
@@ -65,6 +73,8 @@ struct ant_http_request_s {
 
   struct tls_context_s *tls;
   bool (*verify_peer)(struct tlsuv_engine_s *engine, void *user_data);
+  void (*on_upload_drain)(void *user_data);
+  ant_http_upload_t *upload;
 
   char *host_url;
   char *tls_host;
@@ -110,6 +120,10 @@ static void ant_http_request_free(ant_http_request_t *req) {
   ant_http_headers_free((ant_http_header_t *)req->response.headers);
   ant_http_headers_free(req->headers);
   free(req->error_message);
+  if (req->upload) {
+    req->upload->req = NULL;
+    if (req->upload->chunks == 0) free(req->upload);
+  }
   free(req->host_url);
   free(req->tls_host);
   free(req->method);
@@ -119,8 +133,29 @@ static void ant_http_request_free(ant_http_request_t *req) {
   free(req);
 }
 
-static void ant_http_upload_chunk_cb(tlsuv_http_req_t *http_req, char *body, ssize_t len) {
-  free(body);
+typedef struct {
+  ant_http_upload_t *upload;
+  size_t len;
+  char data[];
+} ant_http_upload_chunk_t;
+
+static void ant_http_upload_chunk_cb(tlsuv_http_req_t *http_req, char *body, ssize_t status) {
+  ant_http_upload_chunk_t *chunk = (ant_http_upload_chunk_t *)(body - offsetof(ant_http_upload_chunk_t, data));
+  ant_http_upload_t *upload = chunk->upload;
+  ant_http_request_t *req = upload->req;
+
+  upload->queued -= chunk->len;
+  upload->chunks--;
+  free(chunk);
+
+  if (!req) {
+    if (upload->chunks == 0) free(upload);
+    return;
+  }
+
+  if (req->completed || status < 0 || !upload->full || upload->queued > ANT_HTTP_UPLOAD_LIMIT / 2) return;
+  upload->full = false;
+  if (req->on_upload_drain) req->on_upload_drain(req->user_data);
 }
 
 static char *ant_http_build_host_url(const struct tlsuv_url_s *url) {
@@ -672,19 +707,35 @@ bool Ant_Http_RequestPaused(const ant_http_request_t *req) {
 }
 
 int ant_http_request_write(ant_http_request_t *req, const uint8_t *chunk, size_t len) {
-  uint8_t *copy = NULL;
-  int rc = 0;
-
   if (!req || !req->req || req->completed) return UV_EINVAL;
   if (len == 0) return 0;
 
-  copy = malloc(len);
-  if (!copy) return UV_ENOMEM;
-  memcpy(copy, chunk, len);
+  if (!req->upload) {
+    req->upload = calloc(1, sizeof(*req->upload));
+    if (!req->upload) return UV_ENOMEM;
+    req->upload->req = req;
+  }
 
-  rc = tlsuv_http_req_data(req->req, (const char *)copy, len, ant_http_upload_chunk_cb);
-  if (rc != 0) free(copy);
-  return rc;
+  ant_http_upload_chunk_t *copy = malloc(sizeof(*copy) + len);
+  if (!copy) return UV_ENOMEM;
+  copy->upload = req->upload;
+  copy->len = len;
+  memcpy(copy->data, chunk, len);
+
+  int rc = tlsuv_http_req_data(req->req, copy->data, len, ant_http_upload_chunk_cb);
+  if (rc != 0) {
+    free(copy);
+    return rc;
+  }
+
+  req->upload->chunks++;
+  req->upload->queued += len;
+  if (req->upload->queued > ANT_HTTP_UPLOAD_LIMIT) req->upload->full = true;
+  return 0;
+}
+
+bool Ant_Http_RequestUploadFull(const ant_http_request_t *req) {
+  return req->upload && req->upload->full;
 }
 
 void ant_http_request_end(ant_http_request_t *req) {
@@ -771,6 +822,7 @@ int ant_http_request_start(
   req->pool = options->pool && !options->pool->closing ? options->pool : NULL;
   req->tls = options->tls;
   req->verify_peer = options->verify_peer;
+  req->on_upload_drain = options->on_upload_drain;
 
   req->host_url = ant_http_build_host_url(&parsed);
   req->path = ant_http_build_path(&parsed);

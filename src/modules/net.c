@@ -44,6 +44,11 @@
 typedef struct net_connect_args_s net_connect_args_t;
 typedef struct net_write_args_s  net_write_args_t;
 
+typedef struct net_write_callback_s {
+  struct net_write_callback_s *next;
+  ant_value_t callback;
+} net_write_callback_t;
+
 struct net_socket_s {
   ant_t *js;
   ant_value_t obj;
@@ -60,6 +65,8 @@ struct net_socket_s {
   bool had_error;
   bool need_drain;
   bool lookup_pending;
+  net_write_callback_t *write_callbacks;
+  net_write_callback_t **write_callbacks_tail;
   uint64_t connect_attempt_timeout_ms;
   bool synced_pending;
   bool synced_connecting;
@@ -190,6 +197,11 @@ static bool net_parse_write_args(ant_native_params_t, net_write_args_t *out) {
 
   if (nargs < 1 || vtype(args[0]) == kTypeUndefined || vtype(args[0]) == kTypeNull) return true;
   value = args[0];
+
+  if (is_callable(value)) {
+    out->callback = value;
+    return true;
+  }
 
   if (!buffer_source_get_bytes(js, value, &out->bytes, &out->len)) {
     size_t slen = 0;
@@ -1130,14 +1142,46 @@ static ant_value_t js_net_socket_unref(ant_params_t) {
   return call_this;
 }
 
+static void net_queue_write_callback(ant_t *js, ant_value_t callback, int status) {
+  ant_value_t error = status < 0 ? net_syscall_error(js, status, "write", NULL, 0) : Ant_Value_Null;
+  queue_next_tick_with_args(js, callback, &error, 1);
+}
+
+// writes finish in the order they were made, user_data is set for those with a callback
 static void net_socket_on_write(ant_conn_t *conn, int status, void *user_data) {
   net_socket_t *socket = (net_socket_t *)ant_conn_get_user_data(conn);
+  if (!socket) return;
 
-  if (!socket || !socket->need_drain) return;
-  if (status < 0 || ant_conn_write_queue_size(conn) > 0) return;
-  
+  if (user_data) {
+    net_write_callback_t *write = socket->write_callbacks;
+    socket->write_callbacks = write->next;
+    if (!write->next) socket->write_callbacks_tail = &socket->write_callbacks;
+    net_queue_write_callback(socket->js, write->callback, status);
+    free(write);
+  }
+
+  if (!socket->need_drain || status < 0 || ant_conn_write_queue_size(conn) > 0) return;
   socket->need_drain = false;
   eventemitter_emit_args(socket->js, socket->obj, "drain", NULL, 0);
+}
+
+static net_write_callback_t *net_socket_push_write_callback(net_socket_t *socket, ant_value_t callback) {
+  net_write_callback_t *write = malloc(sizeof(*write));
+  if (!write) return NULL;
+
+  *write = (net_write_callback_t){ .callback = Ant_AsyncContext_Capture(socket->js, callback) };
+  if (!socket->write_callbacks) socket->write_callbacks_tail = &socket->write_callbacks;
+  *socket->write_callbacks_tail = write;
+  socket->write_callbacks_tail = &write->next;
+  return write;
+}
+
+static void net_socket_drop_write_callback(net_socket_t *socket, net_write_callback_t *write) {
+  net_write_callback_t **it = &socket->write_callbacks;
+  while (*it != write) it = &(*it)->next;
+  *it = NULL;
+  socket->write_callbacks_tail = it;
+  free(write);
 }
 
 static ant_value_t js_net_socket_write(ant_params_t) {
@@ -1145,23 +1189,29 @@ static ant_value_t js_net_socket_write(ant_params_t) {
   net_write_args_t parsed;
 
   if (!socket) return Ant_Exception_Current(js);
-  if (!socket->conn) return Ant_Value_False;
   if (!net_parse_write_args(js, args, nargs, &parsed)) return parsed.error;
-  if (parsed.len == 0) return Ant_Value_True;
 
-  int rc = ant_conn_write_copy(socket->conn, (const char *)parsed.bytes, parsed.len, net_socket_on_write, NULL);
-  if (rc == UV_ENOMEM) return Ant_Error_CreateOutOfMemory(js);
-  if (rc != 0) return Ant_Value_False;
+  bool has_callback = is_callable(parsed.callback);
+  if (!socket->conn || parsed.len == 0) {
+    if (has_callback) net_queue_write_callback(js, parsed.callback, socket->conn ? 0 : UV_EPIPE);
+    return Ant_Value_FromBool(socket->conn != NULL);
+  }
+
+  net_write_callback_t *write = has_callback ? net_socket_push_write_callback(socket, parsed.callback) : NULL;
+  if (has_callback && !write) return Ant_Error_CreateOutOfMemory(js);
+
+  int rc = ant_conn_write_copy(socket->conn, (const char *)parsed.bytes, parsed.len, net_socket_on_write, write);
+  if (rc != 0) {
+    if (write) net_socket_drop_write_callback(socket, write);
+    if (rc == UV_ENOMEM) return Ant_Error_CreateOutOfMemory(js);
+    if (write) net_queue_write_callback(js, parsed.callback, rc);
+    return Ant_Value_False;
+  }
 
   bool ok = ant_conn_write_queue_size(socket->conn) < NET_SOCKET_HIGH_WATER_MARK;
   if (!ok) socket->need_drain = true;
 
-  GC_ROOT_SCOPE(root_mark, js);
-  GC_ROOT_PIN(js, parsed.callback);
   net_socket_sync_state(socket);
-  
-  if (is_callable(parsed.callback)) sv_call_value(js, parsed.callback, Ant_Value_Undefined, NULL, 0);
-  
   return Ant_Value_FromBool(ok);
 }
 
@@ -1182,7 +1232,7 @@ static ant_value_t js_net_socket_end(ant_params_t) {
   }
   
   ant_conn_shutdown_write(socket->conn);
-  if (is_callable(parsed.callback)) sv_call_value(js, parsed.callback, Ant_Value_Undefined, NULL, 0);
+  if (parsed.len == 0 && is_callable(parsed.callback)) sv_call_value(js, parsed.callback, Ant_Value_Undefined, NULL, 0);
   
   return call_this;
 }
@@ -1805,5 +1855,8 @@ void gc_mark_net(ant_t *js, gc_mark_fn mark) {
   net_socket_t *socket = NULL;
 
   for (server = js->net_servers; server; server = server->next) mark(js, server->obj);
-  for (socket = js->net_sockets; socket; socket = socket->next) mark(js, socket->obj);
+  for (socket = js->net_sockets; socket; socket = socket->next) {
+    mark(js, socket->obj);
+    for (net_write_callback_t *write = socket->write_callbacks; write; write = write->next) mark(js, write->callback);
+  }
 }

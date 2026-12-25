@@ -20,6 +20,7 @@
 #include "gc/modules.h"
 #include "gc/roots.h"
 #include "modules/abort.h"
+#include "modules/assert.h"
 #include "modules/blob.h"
 #include "modules/buffer.h"
 #include "modules/fetch.h"
@@ -60,6 +61,7 @@ struct fetch_request_s {
   bool response_started;
   bool lazy_body;
   bool raw_response;
+  bool upload_waiting;
   
   uint64_t network_request_id;
   size_t network_encoded_length;
@@ -184,7 +186,8 @@ static void fetch_cancel_request_body(fetch_request_t *req, ant_value_t reason) 
   ant_value_t stream = js_get_slot(req->request_obj, SLOT_REQUEST_BODY_STREAM);
 
   if (!data || !data->body_is_stream || !rs_is_stream(stream)) return;
-  readable_stream_cancel(req->js, stream, reason);
+  ant_value_t result = readable_stream_cancel(req->js, stream, reason);
+  if (vtype(result) == kTypePromise) promise_mark_handled(result);
 }
 
 static void fetch_error_response_body(fetch_request_t *req, ant_value_t reason) {
@@ -995,10 +998,18 @@ static ant_value_t fetch_upload_on_read(ant_params_t) {
     return Ant_Value_Undefined;
   }
 
-  fetch_upload_schedule_next_read(req);
+  req->upload_waiting = Ant_Http_RequestUploadFull(req->http_req);
+  if (!req->upload_waiting) fetch_upload_schedule_next_read(req);
   fetch_request_release(req);
 
   return Ant_Value_Undefined;
+}
+
+static void fetch_http_on_upload_drain(void *user_data) {
+  fetch_request_t *req = (fetch_request_t *)user_data;
+  if (!req->upload_waiting || req->aborted) return;
+  req->upload_waiting = false;
+  fetch_upload_schedule_next_read(req);
 }
 
 static void fetch_upload_schedule_next_read(fetch_request_t *req) {
@@ -1092,6 +1103,8 @@ static void fetch_http_on_complete(
         fetch_body_pump(js, body, controller);
       }
     }
+    // a server may answer before it has read the whole request body: nobody reads the rest
+    fetch_cancel_request_body(req, Ant_Value_Undefined);
   } else fetch_reject(req, fetch_type_error(js, "fetch completed without a response"));
 
   ant_inspector_network_finish(req->network_request_id, req->network_encoded_length);
@@ -1195,6 +1208,7 @@ void fetch_start_http(fetch_request_t *req) {
   
   if (!req->js->http_pool) req->js->http_pool = ant_http_pool_create(req->js->loop);
   options.pool = req->js->http_pool;
+  options.on_upload_drain = fetch_http_on_upload_drain;
 
   ant_value_t tls = fetch_apply_tls_options(req, &options);
   if (is_err(tls)) {

@@ -151,7 +151,6 @@ function makeSocketState(server, socket) {
     closed: false,
     upgradeEvent: null,
     watchingDrain: false,
-    queuedBytes: 0,
     keepAliveTimer: null,
     active: false,
     awaitingHead: true,
@@ -652,6 +651,10 @@ export class ClientRequest extends OutgoingMessage {
     this._headers = createHeadersObject();
     this._bodyChunks = [];
     this._bodyStream = null;
+    this._bodyQueued = 0;
+    this._writeCallbacks = [];
+    this._finishBody = null;
+    this._needDrain = false;
     this._flushScheduled = false;
     this._responded = false;
     this._controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -718,7 +721,17 @@ export class ClientRequest extends OutgoingMessage {
     };
 
     if (streaming) {
-      init.body = new ReadableStream({ start: controller => (this._bodyStream = controller) });
+      init.body = new ReadableStream(
+        {
+          start: controller => (this._bodyStream = controller),
+          pull: () => this._bodyFlushed(),
+          cancel: reason => {
+            this._bodyStream = null;
+            this._bodyFlushed(reason);
+          }
+        },
+        { highWaterMark: HIGH_WATER_MARK, size: chunk => chunk.byteLength }
+      );
       init.duplex = 'half';
     } else init.body = getFetchBody(this._bodyChunks);
 
@@ -740,6 +753,7 @@ export class ClientRequest extends OutgoingMessage {
       .catch(error => {
         this._clearTimeoutTimer();
         if (this.destroyed) return;
+        this._failWrites(error);
         if (this._timedOut) {
           this._emitClose();
           return;
@@ -836,6 +850,26 @@ export class ClientRequest extends OutgoingMessage {
     if (body && body.length > 0) this._bodyStream.enqueue(body);
   }
 
+  // the transport has taken everything it was given, or it needs no more
+  _bodyFlushed(error = null) {
+    const stream = this._bodyStream;
+    if (stream && (stream.desiredSize < HIGH_WATER_MARK || this._bodyChunks.length > 0)) return;
+
+    const callbacks = this._writeCallbacks;
+    this._writeCallbacks = [];
+    this._bodyQueued = 0;
+
+    if (this._needDrain) {
+      this._needDrain = false;
+      if (!this.finished && !this.destroyed) this.emit('drain');
+    }
+    for (const callback of callbacks) callback(error);
+
+    const finish = this._finishBody;
+    this._finishBody = null;
+    if (finish && !error) finish();
+  }
+
   _flushBody() {
     this._flushScheduled = false;
     if (this.destroyed || this.finished) return;
@@ -879,14 +913,27 @@ export class ClientRequest extends OutgoingMessage {
   write(chunk, encoding, callback) {
     if (this.finished) throw new Error('write after end');
     if (this.destroyed) return false;
-    this._bodyChunks.push(bufferFrom(chunk, typeof encoding === 'string' ? encoding : undefined));
-    if (!this._flushScheduled && !hasUpgradeHeader(this._headers)) {
+    if (typeof encoding === 'function') callback = encoding;
+
+    // an upgrade sends no body, and a server that has answered may not take the rest of it
+    if (hasUpgradeHeader(this._headers) || (this._dispatchStarted && !this._bodyStream)) {
+      if (typeof callback === 'function') process.nextTick(callback, null);
+      return true;
+    }
+
+    const body = bufferFrom(chunk, typeof encoding === 'string' ? encoding : undefined);
+    this._bodyChunks.push(body);
+    this._bodyQueued += body.length;
+    if (typeof callback === 'function') this._writeCallbacks.push(callback);
+
+    if (!this._flushScheduled) {
       this._flushScheduled = true;
       queueMicrotask(() => this._flushBody());
     }
-    if (typeof encoding === 'function') callback = encoding;
-    if (typeof callback === 'function') callback();
-    return true;
+
+    if (this._bodyQueued < HIGH_WATER_MARK) return true;
+    this._needDrain = true;
+    return false;
   }
 
   end(chunk, encoding, callback) {
@@ -905,15 +952,29 @@ export class ClientRequest extends OutgoingMessage {
       this._bodyChunks.push(bufferFrom(chunk, encoding));
     }
 
-    if (this._bodyStream && !this.destroyed) {
-      this._drainBody();
-      this._bodyStream.close();
-    }
     this.finished = true;
-    this.emit('finish');
-    if (typeof callback === 'function') callback();
+    const finish = () => {
+      if (this._bodyStream && !this.destroyed) this._bodyStream.close();
+      this.emit('finish');
+      if (typeof callback === 'function') callback();
+    };
+
+    if (this._bodyStream && !this.destroyed) this._drainBody();
+    if (this._writeCallbacks.length === 0) finish();
+    else {
+      this._finishBody = finish;
+      if (!this._bodyStream) process.nextTick(() => this._bodyFlushed());
+    }
+
     this._dispatch(false);
     return this;
+  }
+
+  _failWrites(error) {
+    this._bodyStream = null;
+    this._bodyChunks = [];
+    if (this._writeCallbacks.length > 0)
+      process.nextTick(() => this._bodyFlushed(error || httpError(Error, 'ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed')));
   }
 
   abort() {
@@ -928,6 +989,7 @@ export class ClientRequest extends OutgoingMessage {
     if (this._socket && typeof this._socket.destroy === 'function') this._socket.destroy();
     if (this._controller) this._controller.abort(error || createAbortError('Request destroyed'));
     if (!error && !this._responded) error = connResetError('socket hang up');
+    this._failWrites(error);
     setImmediate(() => {
       if (error) this.emit('error', error);
       this._emitClose();
@@ -1068,19 +1130,6 @@ function watchSocketDrain(state) {
   if (state.watchingDrain) return;
   state.watchingDrain = true;
   state.socket.on('drain', () => emitResponseDrain(state));
-}
-
-function writeSocket(state, chunk) {
-  const { socket } = state;
-  if (!socket.encrypted) return socket.write(chunk);
-
-  // TLS sockets report no backpressure, only when each write has been flushed
-  state.queuedBytes += chunk.length;
-  socket.write(chunk, () => {
-    state.queuedBytes -= chunk.length;
-    if (state.queuedBytes === 0) emitResponseDrain(state);
-  });
-  return state.queuedBytes < HIGH_WATER_MARK;
 }
 
 function emitResponseClose(res) {
@@ -1291,24 +1340,27 @@ export class ServerResponse extends EventEmitter {
     this._pendingHead = head;
   }
 
-  _send(...parts) {
+  _send(callback, ...parts) {
     if (this._pendingHead !== null) {
       parts.unshift(this._pendingHead);
       this._pendingHead = null;
     }
 
     const length = parts.reduce((total, part) => total + part.length, 0);
-    if (length === 0) return true;
-    if (parts.length > 1 && length <= MAX_JOINED_WRITE) return writeSocket(this._socketState, Buffer.concat(parts, length));
+    if (length === 0) {
+      if (callback) process.nextTick(callback, null);
+      return true;
+    }
 
-    let accepted = true;
-    for (const part of parts) if (part.length > 0) accepted = writeSocket(this._socketState, part);
-    return accepted;
+    const { socket } = this;
+    if (parts.length > 1 && length <= MAX_JOINED_WRITE) parts = [Buffer.concat(parts, length)];
+    while (parts.length > 1) socket.write(parts.shift());
+    return callback ? socket.write(parts[0], callback) : socket.write(parts[0]);
   }
 
   flushHeaders() {
     if (!this.headersSent) this._implicitHeader();
-    this._send();
+    this._send(null);
   }
 
   write(chunk, encoding, callback) {
@@ -1327,13 +1379,21 @@ export class ServerResponse extends EventEmitter {
     if (typeof encoding === 'function') callback = encoding;
     if (!this.headersSent) this.writeHead(this.statusCode, this.statusMessage, null, 0);
 
-    const accepted = this._send(this._chunked && body.length > 0 ? httpWriter.writeChunk(body) : body);
+    const flushed = typeof callback === 'function' ? this._trackWrite(callback) : null;
+    const accepted = this._send(flushed, this._chunked && body.length > 0 ? httpWriter.writeChunk(body) : body);
     if (!accepted) {
       this._needDrain = true;
       watchSocketDrain(this._socketState);
     }
-    if (typeof callback === 'function') callback();
     return accepted;
+  }
+
+  _trackWrite(callback) {
+    this._pendingWrites++;
+    return error => {
+      callback(error);
+      if (--this._pendingWrites === 0 && this._finish) this._finish();
+    };
   }
 
   end(chunk, encoding, callback) {
@@ -1363,9 +1423,9 @@ export class ServerResponse extends EventEmitter {
 
     if (!this.headersSent) this.writeHead(this.statusCode, this.statusMessage, null, body.length);
 
-    if (!this._chunked) this._send(body);
-    else if (body.length > 0) this._send(httpWriter.writeChunk(body), httpWriter.writeFinalChunk());
-    else this._send(httpWriter.writeFinalChunk());
+    if (!this._chunked) this._send(null, body);
+    else if (body.length > 0) this._send(null, httpWriter.writeChunk(body), httpWriter.writeFinalChunk());
+    else this._send(null, httpWriter.writeFinalChunk());
 
     this.writableEnded = true;
     this.finished = true;
@@ -1376,7 +1436,11 @@ export class ServerResponse extends EventEmitter {
     const req = this.req;
     if (!keepAlive) this.socket.end();
 
-    process.nextTick(finishResponse, this, req, state, keepAlive, callback);
+    if (this._pendingWrites === 0) process.nextTick(finishResponse, this, req, state, keepAlive, callback);
+    else this._finish = () => {
+      if (state.closed) this._emitClose();
+      else finishResponse(this, req, state, keepAlive, callback);
+    };
     return this;
   }
 
@@ -1388,6 +1452,8 @@ export class ServerResponse extends EventEmitter {
 
 ServerResponse.prototype.destroyed = false;
 ServerResponse.prototype._needDrain = false;
+ServerResponse.prototype._pendingWrites = 0;
+ServerResponse.prototype._finish = null;
 ServerResponse.prototype.closed = false;
 
 export class Server extends net.Server {

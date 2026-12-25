@@ -624,6 +624,7 @@ export function targets() {
     'test_server_failed_start_cleanup.cjs',
     'test_server_fd_and_trailers.cjs',
     'test_node_http_header_validation.cjs',
+    'test_node_http_write_callbacks.mjs',
     'test_module_binding_names.mjs',
     'test_nul_property_keys.cjs',
     'test_numeric_coercion_errors.cjs',

@@ -8,6 +8,8 @@
 
 #define ANT_HTTP_CONNECT_TIMEOUT_MS 10000
 
+static constexpr size_t ANT_HTTP_UPLOAD_LIMIT = 256 * 1024;
+
 typedef struct ant_http_header_s {
   char *name;
   char *value;
@@ -41,6 +43,8 @@ typedef struct {
   const char *tls_host;
   bool (*verify_peer)(struct tlsuv_engine_s *engine, void *user_data);
 
+  // called when a write leaves no more than half of ANT_HTTP_UPLOAD_LIMIT bytes to be sent
+  void (*on_upload_drain)(void *user_data);
 } ant_http_request_options_t;
 
 typedef struct {
@@ -84,6 +88,7 @@ uv_loop_t *Ant_Http_RequestLoop(const ant_http_request_t *req);
 int ant_http_request_cancel(ant_http_request_t *req);
 void ant_http_request_abort(ant_http_request_t *req);
 int ant_http_request_write(ant_http_request_t *req, const uint8_t *chunk, size_t len);
+bool Ant_Http_RequestUploadFull(const ant_http_request_t *req);
 
 // a paused request reads nothing, notices no disconnect and does not keep the loop alive
 void Ant_Http_RequestSetPaused(ant_http_request_t *req, bool paused);
