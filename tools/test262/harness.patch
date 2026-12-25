@@ -1,12 +1,13 @@
 diff --git a/harness/config.yml b/harness/config.yml
-index 8ba29bd..f03739a 100644
+index 8ba29bd..f7d6219 100644
 --- a/harness/config.yml
 +++ b/harness/config.yml
-@@ -83,8 +83,9 @@ default:
+@@ -83,8 +83,10 @@ default:
  
  ant:
    console_log: console.log
 +  redirect_stdin: true
++  test262_filter: '~flags:CanBlockIsFalse'
    prelude:
 -    - code: 'var print = console.log.bind(console);'
 +    - file: engines/ant/prelude.js

@@ -125,7 +125,7 @@ time.
 the pass rates and, when a previous results file is given, lists the tests
 that passed there and fail now. It exits 1 when there is one. A test that
 passed before and did not run now counts as failing when both files come from
-the same test262 revision.
+the same test262 revision. Tests that `harness.patch` filters out do not count.
 
 The `test262` workflow runs the suite weekly and on demand against a Linux
 arm64 build, uploads the results file, and writes that comparison against the

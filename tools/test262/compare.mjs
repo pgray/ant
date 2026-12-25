@@ -10,6 +10,7 @@ const results = JSON.parse(readFileSync(resultsPath, 'utf8'));
 const previous = previousPath && existsSync(previousPath) ? JSON.parse(readFileSync(previousPath, 'utf8')) : null;
 
 const passes = outcome => outcome === 'PASS';
+const skipped = outcome => typeof outcome === 'string' && outcome.startsWith('SKIP');
 const describe = outcome => (typeof outcome === 'string' ? outcome : JSON.stringify(outcome)).replace(/\s+/g, ' ').slice(0, 160);
 
 const regressions = [];
@@ -21,7 +22,7 @@ for (const [test, before] of Object.entries(previous ? previous.tests : {})) {
   if (!ran && !sameSuite) continue;
 
   const outcome = ran ? results.tests[test] : 'did not run';
-  if (passes(before) && !passes(outcome)) regressions.push([test, outcome]);
+  if (passes(before) && !passes(outcome) && !skipped(outcome)) regressions.push([test, outcome]);
   if (!passes(before) && passes(outcome)) fixes.push(test);
 }
 

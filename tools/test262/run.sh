@@ -7,7 +7,7 @@ TEST262_REPOSITORY=https://github.com/tc39/test262.git
 TEST262_REVISION=3655e7464de3d52643ecddd4b5f9f4f3e7f62398
 
 if [ $# -lt 2 ]; then
-  echo "usage: tools/test262/run.sh <ant-binary> <results.json> [test262.py arguments...]" >&2
+  echo "usage: tools/test262/run.sh <ant-binary> <results.json> [test paths, test262.py options...]" >&2
   exit 2
 fi
 
@@ -51,4 +51,4 @@ cp "$binary" "$work/bin/ant"
 jobs=${TEST262_JOBS:-$(getconf _NPROCESSORS_ONLN)}
 cd "$work/javascript-zoo"
 "$work/venv/bin/python" conformance/test262.py \
-  --test262-dir "$work/test262" --report-dirs -j "$jobs" -o "$output" "$@" "$work/bin/ant"
+  --test262-dir "$work/test262" --report-dirs -j "$jobs" -o "$output" "$work/bin/ant" "$@"
