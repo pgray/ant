@@ -884,6 +884,7 @@ export function targets() {
     'test_syntax_lexical_grammar.cjs',
     'test_typedarray_join_separator.cjs',
     'test_try_requires_handler.cjs',
+    'test_try_completion_value.cjs',
     'test_typedarray_length_jit.cjs',
     'test_typedarray_named_read_ic.cjs',
     'test_typedarray_find_last.cjs',

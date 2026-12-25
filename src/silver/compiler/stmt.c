@@ -720,13 +720,24 @@ void compile_while(sv_compiler_t *c, sv_ast_t *node) {
 static void compile_finally_block(sv_compiler_t *c, sv_ast_t *finally_body) {
   int finally_jump = emit_jump(c, OP_FINALLY);
   unwind_push(c, UNW_FINALLY_BODY);
+  int completion = has_completion_accumulator(c) ? add_hidden_local(c) : -1;
+  if (completion >= 0) {
+    emit_get_local(c, c->completion_local);
+    emit_put_local(c, completion);
+    emit_set_completion_undefined(c);
+  }
   compile_stmt(c, finally_body);
+  if (completion >= 0) {
+    emit_get_local(c, completion);
+    emit_put_local(c, c->completion_local);
+  }
   unwind_pop(c);
   emit_op(c, OP_FINALLY_RET);
   patch_jump(c, finally_jump);
 }
 
 static void compile_catch_body(sv_compiler_t *c, sv_ast_t *node) {
+  emit_set_completion_undefined(c);
   check_catch_declarations(c, ast_catch_param(node), ast_catch_body(node));
   begin_scope(c);
   if (ast_catch_param(node) && ast_catch_param(node)->type == N_IDENT) {

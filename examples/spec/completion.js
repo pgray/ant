@@ -28,7 +28,7 @@ test('do while empty body overwrites previous expression with undefined', eval("
 test('with empty body overwrites previous expression with undefined', (0, eval)("'a'; with ({}) ;"), undefined);
 
 test('empty finally preserves try completion', eval("try { 'a' } finally { }"), 'a');
-test('non-empty finally overrides try completion', eval("try { 'a' } finally { 'b' }"), 'b');
+test('normal finally keeps try completion', eval("try { 'a' } finally { 'b' }"), 'a');
 test('empty try finally overwrites previous expression with undefined', eval("'a'; try { } finally { }"), undefined);
 
 test('break label preserves previous non-empty completion', eval("outer: { 'before'; break outer; 'after'; }"), 'before');
