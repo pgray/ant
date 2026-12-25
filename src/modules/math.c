@@ -1,4 +1,6 @@
 #include <float.h>
+#include <math.h>
+#include <string.h>
 
 #include "ant.h"
 #include "cfunc.h"
@@ -6,6 +8,7 @@
 #include "internal.h"
 
 #include "modules/crypto.h"
+#include "modules/iterator.h"
 #include "modules/math.h"
 
 #if DBL_MANT_DIG >= 64
@@ -238,6 +241,103 @@ static ant_value_t builtin_Math_min(ant_params_t) {
   return math_min_max(js, args, nargs, false);
 }
 
+// Exact fixed-point accumulator in units of 2^-1074. The 32-bit limbs are kept
+// in int64_t so carries only need propagating once every 2^30 additions.
+static constexpr int SUM_LIMBS = 70;
+static constexpr uint32_t SUM_NORMALIZE_INTERVAL = 1u << 30;
+
+typedef struct {
+  int64_t limbs[SUM_LIMBS];
+  uint32_t pending;
+  bool finite;
+  bool nan;
+  bool positive_infinity;
+  bool negative_infinity;
+} math_sum_t;
+
+static void math_sum_normalize(math_sum_t *sum) {
+  int64_t carry = 0;
+  for (int i = 0; i < SUM_LIMBS - 1; i++) {
+    int64_t limb = sum->limbs[i] + carry;
+    carry = limb >> 32;
+    sum->limbs[i] = limb & UINT32_MAX;
+  }
+  sum->limbs[SUM_LIMBS - 1] += carry;
+  sum->pending = 0;
+}
+
+static void math_sum_add(math_sum_t *sum, double value) {
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  uint32_t exponent = (uint32_t)(bits >> 52) & 0x7FF;
+  uint64_t mantissa = bits & ((UINT64_C(1) << 52) - 1);
+  if (exponent) mantissa |= UINT64_C(1) << 52;
+
+  uint32_t shift = exponent ? exponent - 1 : 0, offset = shift & 31;
+  uint64_t low = mantissa << offset;
+  uint64_t parts[3] = { low & UINT32_MAX, low >> 32, offset ? mantissa >> (64 - offset) : 0 };
+  for (uint32_t i = 0; i < 3; i++) {
+    int64_t part = (int64_t)parts[i];
+    sum->limbs[(shift >> 5) + i] += signbit(value) ? -part : part;
+  }
+  if (++sum->pending == SUM_NORMALIZE_INTERVAL) math_sum_normalize(sum);
+}
+
+static inline uint64_t math_sum_bit(const math_sum_t *sum, int bit) {
+  return ((uint64_t)sum->limbs[bit >> 5] >> (bit & 31)) & 1;
+}
+
+static double math_sum_finite(math_sum_t *sum) {
+  math_sum_normalize(sum);
+  bool negative = sum->limbs[SUM_LIMBS - 1] < 0;
+  if (negative) {
+    for (int i = 0; i < SUM_LIMBS; i++) sum->limbs[i] = -sum->limbs[i];
+    math_sum_normalize(sum);
+  }
+
+  int top = SUM_LIMBS * 32 - 1;
+  while (top >= 0 && !math_sum_bit(sum, top)) top--;
+  int shift = top > 52 ? top - 52 : 0;
+
+  uint64_t mantissa = 0;
+  for (int bit = top; bit >= shift; bit--) mantissa = mantissa << 1 | math_sum_bit(sum, bit);
+
+  if (shift > 0 && math_sum_bit(sum, shift - 1)) {
+    bool sticky = mantissa & 1;
+    for (int bit = shift - 2; bit >= 0 && !sticky; bit--) sticky = math_sum_bit(sum, bit);
+    mantissa += sticky;
+  }
+
+  double result = ldexp((double)mantissa, shift - 1074);
+  return negative ? -result : result;
+}
+
+static iter_action_t math_sum_iter(ant_t *js, ant_value_t value, void *ctx, ant_value_t *out) {
+  math_sum_t *sum = ctx;
+  if (vtype(value) != kTypeNumber) {
+    *out = js_mkerr_typed(js, JS_ERR_TYPE, "Math.sumPrecise requires every value to be a number");
+    return ITER_ERROR;
+  }
+
+  double number = Ant_Value_AsNumberUnchecked(value);
+  if (isnan(number)) sum->nan = true;
+  else if (isinf(number)) *(number > 0 ? &sum->positive_infinity : &sum->negative_infinity) = true;
+  else if (number != 0) { math_sum_add(sum, number); sum->finite = true; }
+  else if (!signbit(number)) sum->finite = true;
+  return ITER_CONTINUE;
+}
+
+static ant_value_t builtin_Math_sumPrecise(ant_params_t) {
+  math_sum_t sum = {0};
+  ant_value_t status = iter_foreach(js, nargs > 0 ? args[0] : Ant_Value_Undefined, math_sum_iter, &sum);
+  if (is_err(status)) return status;
+
+  if (sum.nan || (sum.positive_infinity && sum.negative_infinity)) return Ant_Value_FromNumber((double)NAN);
+  if (sum.positive_infinity) return Ant_Value_FromNumber((double)INFINITY);
+  if (sum.negative_infinity) return Ant_Value_FromNumber(-(double)INFINITY);
+  return Ant_Value_FromNumber(sum.finite ? math_sum_finite(&sum) : -0.0);
+}
+
 static ant_value_t builtin_Math_random(ant_params_t) {
   uint64_t r = 0;
   if (Ant_Crypto_FillRandom(&r, sizeof(r)) < 0) {
@@ -310,6 +410,7 @@ void init_math_module(ant_t *js) {
   defmethod(js, math_obj, "sin", 3, Ant_Function_CreateEx(builtin_Math_sin, 1, CFUNC_REALM_FREE));
   defmethod(js, math_obj, "sinh", 4, Ant_Function_CreateEx(builtin_Math_sinh, 1, CFUNC_REALM_FREE));
   defmethod(js, math_obj, "sqrt", 4, Ant_Function_CreateEx(builtin_Math_sqrt, 1, CFUNC_REALM_FREE));
+  defmethod(js, math_obj, "sumPrecise", 10, Ant_Function_CreateWithArity(builtin_Math_sumPrecise, 1));
   defmethod(js, math_obj, "tan", 3, Ant_Function_CreateEx(builtin_Math_tan, 1, CFUNC_REALM_FREE));
   defmethod(js, math_obj, "tanh", 4, Ant_Function_CreateEx(builtin_Math_tanh, 1, CFUNC_REALM_FREE));
   defmethod(js, math_obj, "trunc", 5, Ant_Function_CreateEx(builtin_Math_trunc, 1, CFUNC_REALM_FREE));

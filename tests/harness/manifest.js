@@ -594,6 +594,7 @@ export function targets() {
     'test_net_socket_readable.mjs',
     'test_new_prototype_cache.cjs',
     'test_math_own_key_order.cjs',
+    'test_math_sum_precise.cjs',
     'test_node_events_once_prototype_spoof.cjs',
     'test_node_http_client_raw_response.cjs',
     'test_node_http_incoming_message_readable.cjs',
