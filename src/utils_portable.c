@@ -51,41 +51,27 @@ double half_to_double(uint16_t bits16) {
 }
 
 uint16_t double_to_half(double value) {
-  float input = (float)value;
-  
-  uint32_t bits32 = 0;
-  uint32_t sign = 0;
-  uint32_t exp = 0;
-  uint32_t mant = 0;
-  int32_t exp16 = 0;
-  uint16_t out = 0;
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
 
-  memcpy(&bits32, &input, sizeof(bits32));
-  sign = (bits32 >> 16) & 0x8000u;
-  exp = (bits32 >> 23) & 0xffu;
-  mant = bits32 & 0x007fffffu;
+  uint32_t sign = (uint32_t)(bits >> 48) & 0x8000u;
+  uint64_t mant = bits & 0xfffffffffffffull;
+  int32_t exp = (int32_t)((bits >> 52) & 0x7ffu);
+  if (exp == 0x7ff) return (uint16_t)(sign | (mant ? 0x7e00u : 0x7c00u));
 
-  if (exp == 0xffu) {
-    if (mant != 0) return (uint16_t)(sign | 0x7e00u);
-    return (uint16_t)(sign | 0x7c00u);
-  }
-
-  exp16 = (int32_t)exp - 127 + 15;
+  int32_t exp16 = exp - 1023 + 15;
   if (exp16 >= 0x1f) return (uint16_t)(sign | 0x7c00u);
+  if (exp16 < -10) return (uint16_t)sign;
 
-  if (exp16 <= 0) {
-    if (exp16 < -10) return (uint16_t)sign;
-    mant |= 0x00800000u;
-    uint32_t shift = (uint32_t)(14 - exp16);
-    uint16_t sub = (uint16_t)(mant >> shift);
-    if ((mant >> (shift - 1)) & 1u) sub++;
-    return (uint16_t)(sign | sub);
-  }
+  // ties to even, straight from the double: going through float rounds twice
+  mant |= 1ull << 52;
+  uint32_t shift = exp16 > 0 ? 42 : (uint32_t)(43 - exp16);
+  uint64_t half = 1ull << (shift - 1), rest = mant & ((half << 1) - 1);
+  uint32_t out = (uint32_t)(mant >> shift);
+  if (rest > half || (rest == half && (out & 1))) out++;
+  if (exp16 > 0) out += (uint32_t)(exp16 - 1) << 10;
 
-  out = (uint16_t)(sign | ((uint32_t)exp16 << 10) | (mant >> 13));
-  if (mant & 0x00001000u) out++;
-  
-  return out;
+  return (uint16_t)(sign | out);
 }
 
 static inline bool rt_reserve(const repl_template_t *t, size_t dlen) {
