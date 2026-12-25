@@ -115,6 +115,7 @@ enum {
 enum {
   SQLITE_LIMIT_COUNT = 11,
   SQLITE_MAX_HIDDEN = 31,
+  SQLITE_INLINE_ARGS = 8,
 };
 
 typedef struct sqlite_db sqlite_db_t;
@@ -141,6 +142,7 @@ struct sqlite_db {
   uint32_t free_cap;
   bool has_pending;
   bool finalizing;
+  bool stale_refs;
   sqlite_stmt_t *stmts;
   sqlite_session_t *sessions;
   sqlite_db_t *next;
@@ -189,6 +191,7 @@ typedef struct {
 typedef struct {
   uint32_t ref;
   bool ready;
+  bool window;
 } sqlite_aggregate_state_t;
 
 typedef struct {
@@ -309,14 +312,20 @@ static void sqlite_ref_set(sqlite_db_t *db, uint32_t ref, ant_value_t value) {
 }
 
 static uint32_t sqlite_ref_alloc(sqlite_db_t *db, ant_value_t value) {
+  if (db->stale_refs) {
+    db->stale_refs = false;
+    for (uint32_t i = 0; i < db->free_count; i++) sqlite_ref_set(db, db->free_refs[i], Ant_Value_Undefined);
+  }
+
   uint32_t ref = db->free_count > 0 ? db->free_refs[--db->free_count] : db->refs_len++;
   sqlite_ref_set(db, ref, value);
   return ref;
 }
 
 static void sqlite_ref_free(sqlite_db_t *db, uint32_t ref) {
-  if (ref < SQLITE_REF_FIRST || db->finalizing) return;
-  sqlite_ref_set(db, ref, Ant_Value_Undefined);
+  if (ref < SQLITE_REF_FIRST) return;
+  if (db->finalizing) db->stale_refs = true;
+  else sqlite_ref_set(db, ref, Ant_Value_Undefined);
 
   if (db->free_count == db->free_cap) {
     uint32_t cap = db->free_cap ? db->free_cap * 2 : 8;
@@ -557,14 +566,17 @@ static void sqlite_sync_trace(sqlite_db_t *db) {
 }
 
 static void sqlite_stmt_release(sqlite_stmt_t *st) {
-  if (st->stmt) SQ(finalize)(st->stmt);
+  sqlite3_stmt *stmt = st->stmt;
   st->stmt = NULL;
 
-  if (!st->prev) return;
-  *st->prev = st->next;
-  if (st->next) st->next->prev = st->prev;
-  st->prev = NULL;
-  st->next = NULL;
+  if (st->prev) {
+    *st->prev = st->next;
+    if (st->next) st->next->prev = st->prev;
+    st->prev = NULL;
+    st->next = NULL;
+  }
+
+  if (stmt) SQ(finalize)(stmt);
 }
 
 static void sqlite_session_release(sqlite_session_t *session) {
@@ -621,7 +633,11 @@ static void sqlite_stmt_finalize(ant_t *js, ant_object_t *obj) {
   sqlite_stmt_t *st = js_get_native(value, SQLITE_STMT_NATIVE_TAG);
 
   if (st) {
+    // The collector cannot run JS or touch the ref table, which may already be swept.
+    sqlite_db_t *db = st->stmt ? st->db : NULL;
+    if (db) db->finalizing = true;
     sqlite_stmt_release(st);
+    if (db) db->finalizing = false;
     free(st);
   }
 
@@ -661,7 +677,16 @@ static void sqlite_backup_finalize(ant_t *js, ant_object_t *obj) {
 
 static void sqlite_module_finalize(ant_t *js, ant_object_t *obj) {
   ant_value_t value = js_obj_from_ptr(obj);
-  free(js_get_native(value, SQLITE_MODULE_NATIVE_TAG));
+  sqlite_module_state_t *module = js_get_native(value, SQLITE_MODULE_NATIVE_TAG);
+
+  while (module && module->open) {
+    sqlite_db_t *db = module->open;
+    module->open = db->next;
+    db->next = NULL;
+    db->prev = NULL;
+  }
+
+  free(module);
   js_clear_native(value, SQLITE_MODULE_NATIVE_TAG);
 }
 
@@ -947,8 +972,10 @@ static void sqlite_function_call(sqlite3_context *ctx, int argc, sqlite3_value *
   sqlite_function_t *fn = SQ(user_data)(ctx);
   sqlite_db_t *db = fn->db;
 
-  ant_value_t stack[8];
-  ant_value_t *values = argc <= 8 ? stack : malloc((size_t)argc * sizeof(*values));
+  ant_value_t stack[SQLITE_INLINE_ARGS];
+  gc_temp_root_scope_t roots;
+  gc_temp_root_scope_begin_with(db->js, &roots, stack, SQLITE_INLINE_ARGS);
+  ant_value_t *values = gc_temp_root_slots(&roots, (size_t)argc);
 
   if (!values || db->has_pending || !sqlite_call_args(db, values, argc, argv, fn->bigint)) {
     SQ(result_error)(ctx, "", 0);
@@ -958,7 +985,7 @@ static void sqlite_function_call(sqlite3_context *ctx, int argc, sqlite3_value *
     else sqlite_result(db, ctx, result);
   }
 
-  if (values != stack) free(values);
+  gc_temp_root_scope_end(&roots);
 }
 
 static ant_value_t sqlite_function_options(ant_t *js, ant_value_t options, int *text_rep, bool *bigint, bool *varargs) {
@@ -1056,18 +1083,19 @@ static void sqlite_aggregate_apply(sqlite3_context *ctx, int argc, sqlite3_value
   sqlite_aggregate_state_t *state = sqlite_aggregate_state(ctx, agg);
   if (!state) return;
 
-  ant_value_t stack[8];
-  ant_value_t *values = argc + 1 <= 8 ? stack : malloc((size_t)(argc + 1) * sizeof(*values));
-  if (!values) return;
+  ant_value_t stack[SQLITE_INLINE_ARGS];
+  gc_temp_root_scope_t roots;
+  gc_temp_root_scope_begin_with(db->js, &roots, stack, SQLITE_INLINE_ARGS);
+  ant_value_t *values = gc_temp_root_slots(&roots, (size_t)argc + 1);
 
-  values[0] = sqlite_ref_get(db, state->ref);
-  if (sqlite_call_args(db, values + 1, argc, argv, agg->bigint)) {
+  if (values) values[0] = sqlite_ref_get(db, state->ref);
+  if (values && sqlite_call_args(db, values + 1, argc, argv, agg->bigint)) {
     ant_value_t fn = sqlite_ref_get(db, inverse ? agg->inverse_ref : agg->step_ref);
     ant_value_t next = sqlite_callback(db, fn, values, argc + 1);
     if (!is_err(next)) sqlite_ref_set(db, state->ref, next);
   }
 
-  if (values != stack) free(values);
+  gc_temp_root_scope_end(&roots);
 }
 
 static void sqlite_aggregate_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
@@ -1082,16 +1110,23 @@ static void sqlite_aggregate_emit(sqlite3_context *ctx, bool final) {
   sqlite_aggregate_t *agg = SQ(user_data)(ctx);
   sqlite_db_t *db = agg->db;
 
-  sqlite_aggregate_state_t *state = db->has_pending
+  bool skip = db->has_pending || db->finalizing;
+
+  sqlite_aggregate_state_t *state = skip
     ? SQ(aggregate_context)(ctx, 0)
     : sqlite_aggregate_state(ctx, agg);
 
-  if (db->has_pending || !state) {
+  if (final && state && state->window) {
+    sqlite_ref_free(db, state->ref);
+    return;
+  }
+  if (skip || !state) {
     SQ(result_error)(ctx, "", 0);
     if (final && state && state->ready) sqlite_ref_free(db, state->ref);
     return;
   }
 
+  if (!final) state->window = true;
   ant_value_t value = sqlite_ref_get(db, state->ref);
   if (agg->result_ref) value = sqlite_callback(db, sqlite_ref_get(db, agg->result_ref), &value, 1);
 
