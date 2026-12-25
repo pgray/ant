@@ -156,7 +156,12 @@ export function createSocketBodyReader(socket, initialBody, expectedLength, onDo
     else settlePending();
   };
 
-  const onEnd = () => finish();
+  const onEnd = () => {
+    if (expectedLength === null) return finish();
+    const error = new Error('aborted');
+    error.code = 'ECONNRESET';
+    finish(error);
+  };
 
   socket.on('data', push);
   socket.on('end', onEnd);

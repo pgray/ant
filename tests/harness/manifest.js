@@ -610,6 +610,7 @@ export function targets() {
     'test_math_sum_precise.cjs',
     'test_node_events_once_prototype_spoof.cjs',
     'test_node_http_client_raw_response.cjs',
+    'test_node_http_client_request_path.cjs',
     'test_node_http_incoming_message_readable.cjs',
     'test_module_errors.mjs',
     'test_node_http_server_backpressure.mjs',

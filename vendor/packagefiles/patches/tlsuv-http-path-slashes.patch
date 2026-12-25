@@ -1,0 +1,13 @@
+diff --git a/src/http_req.c b/src/http_req.c
+--- a/src/http_req.c
++++ b/src/http_req.c
+@@ -284,7 +284,8 @@
+ } while(0)
+ 
+     const char* path = req->path ? req->path : "";
+-    while (path[0] == SLASH[0]) {
++    // only one: the path of http://host//a is not the path of http://host/a
++    if (path[0] == SLASH[0]) {
+         path++;
+     }
+ 

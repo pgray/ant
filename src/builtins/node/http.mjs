@@ -443,7 +443,9 @@ function buildRequestUrl(options, host) {
     }
   }
 
-  return new URL(String(options.path || '/'), base).toString();
+  // a path of "//other/x" must not replace the host
+  if (path.charCodeAt(0) === 47) return new URL(base.href.slice(0, -1) + path).toString();
+  return new URL(path || '/', base).toString();
 }
 
 function createAbortError(message) {
