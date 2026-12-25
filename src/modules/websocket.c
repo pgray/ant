@@ -54,8 +54,12 @@ struct websocket_state_s {
   ant_ws_opcode_t fragment_opcode;
   uint16_t close_code;
   uint8_t ready_state;
+  uint8_t pongs_in_flight;
+  uint8_t pong_len;
+  uint8_t pong[125];
   char close_reason[124];
   bool is_client: 1;
+  bool pong_waiting: 1;
   bool close_emitted: 1;
   bool close_sent: 1;
   bool close_received: 1;
@@ -80,6 +84,7 @@ enum {
 };
 
 static constexpr uint32_t WS_NATIVE_TAG = Ant_NativeTag("WSOB");
+static constexpr uint8_t WS_MAX_PONGS_IN_FLIGHT = 32;
 static constexpr uint32_t WS_DEFAULT_MAX_PAYLOAD_LEN = 16u * 1024u * 1024u;
 static constexpr uint32_t WS_CLIENT_MAX_PAYLOAD_LEN = 128u * 1024u * 1024u;
 
@@ -454,6 +459,46 @@ static void websocket_send_control(websocket_state_t *ws, ant_ws_opcode_t opcode
   if (out) ant_conn_write(conn, (char *)out, out_len, NULL, NULL);
 }
 
+static void websocket_send_pong(websocket_state_t *ws, const uint8_t *payload, size_t len);
+
+static void websocket_pong_written(websocket_state_t *ws) {
+  ws->pongs_in_flight--;
+  if (!ws->pong_waiting) return;
+  ws->pong_waiting = false;
+  if (!ws->close_sent) websocket_send_pong(ws, ws->pong, ws->pong_len);
+}
+
+// a failed write means the socket is closing and its state may be gone
+static void websocket_server_pong_cb(ant_conn_t *conn, int status, void *user_data) {
+  if (status == 0) websocket_pong_written(user_data);
+}
+
+static void websocket_client_pong_cb(uv_write_t *req, int status) {
+  if (status == 0) websocket_pong_written(websocket_from_client((tlsuv_websocket_t *)req->handle->data));
+  websocket_write_cb(req, status);
+}
+
+// RFC 6455, 5.5.3: only the most recent ping needs an answer, so a peer that does not read queues no more pongs
+static void websocket_send_pong(websocket_state_t *ws, const uint8_t *payload, size_t len) {
+  if (ws->pongs_in_flight >= WS_MAX_PONGS_IN_FLIGHT) {
+    ws->pong_waiting = true;
+    ws->pong_len = (uint8_t)len;
+    if (len > 0) memcpy(ws->pong, payload, len);
+    return;
+  }
+
+  // counted first: a TLS write can complete before it returns
+  ws->pongs_in_flight++;
+  if (ws->is_client) {
+    if (websocket_client_write_frame(ws, ANT_WS_OPCODE_PONG, payload, len, websocket_client_pong_cb) != 0) ws->pongs_in_flight--;
+    return;
+  }
+
+  size_t out_len = 0;
+  uint8_t *out = ant_ws_encode_frame(ANT_WS_OPCODE_PONG, payload, len, false, false, &out_len);
+  if (!out || ant_conn_write(ws->server_conn, (char *)out, out_len, websocket_server_pong_cb, ws) != 0) ws->pongs_in_flight--;
+}
+
 static bool websocket_fail(ant_t *js, websocket_state_t *ws, uint16_t code, const char *reason) {
   websocket_fragment_clear(ws);
   ws->read_stopped = true;
@@ -586,7 +631,7 @@ static bool websocket_handle_frame(ant_t *js, websocket_state_t *ws, const ant_w
       break;
 
     case ANT_WS_OPCODE_PING:
-      websocket_send_control(ws, ANT_WS_OPCODE_PONG, data, len);
+      websocket_send_pong(ws, data, len);
       return true;
 
     case ANT_WS_OPCODE_CLOSE:
