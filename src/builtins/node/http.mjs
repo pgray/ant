@@ -3,7 +3,7 @@ import tls from 'node:tls';
 
 import httpParser from 'ant:internal/http_parser';
 import httpWriter from 'ant:internal/http_writer';
-import { rawResponse } from 'ant:internal/fetch';
+import { rawResponse, tlsOptions } from 'ant:internal/fetch';
 
 import { Buffer } from 'node:buffer';
 import { Readable } from 'node:stream';
@@ -527,6 +527,39 @@ function buildRawRequestHeaders(options, headers) {
   return rawHeaders;
 }
 
+const TLS_CONTEXT_KEYS = ['ca', 'cert', 'key', 'allowPartialChain'];
+
+// options of the agent win over those of the request, as in Node
+function requestTlsOptions(options, agent) {
+  const merged = { ...options, ...agent?.options };
+  const { servername, checkServerIdentity, rejectUnauthorized } = merged;
+  let { secureContext } = merged;
+
+  // an empty list trusts nobody, it must not mean the default CAs
+  if (!secureContext && Array.isArray(merged.ca) && merged.ca.length === 0) throw new TypeError('The "ca" list is empty');
+  if (!secureContext && TLS_CONTEXT_KEYS.some(key => merged[key] != null)) {
+    const cached = agent?._secureContext;
+    if (cached && TLS_CONTEXT_KEYS.every(key => cached[key] === merged[key])) secureContext = cached.secureContext;
+    else {
+      secureContext = tls.createSecureContext(merged);
+      if (agent) {
+        agent._secureContext = { secureContext };
+        for (const key of TLS_CONTEXT_KEYS) agent._secureContext[key] = merged[key];
+      }
+    }
+  }
+
+  if (checkServerIdentity != null && typeof checkServerIdentity !== 'function')
+    throw httpError(TypeError, 'ERR_INVALID_ARG_TYPE', 'The "options.checkServerIdentity" property must be of type function');
+
+  const result = {};
+  if (secureContext) result.secureContext = secureContext;
+  if (servername) result.servername = String(servername);
+  if (checkServerIdentity) result.checkServerIdentity = checkServerIdentity;
+  if (rejectUnauthorized === false) result.rejectUnauthorized = false;
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 export class OutgoingMessage extends EventEmitter {}
 
 class FetchIncomingMessage extends Readable {
@@ -589,7 +622,7 @@ export class ClientRequest extends OutgoingMessage {
   constructor(options = {}, callback) {
     super();
 
-    this.agent = options.agent ?? globalAgent;
+    this.agent = options.agent ?? options._defaultAgent ?? globalAgent;
     this.method = String(options.method || 'GET').toUpperCase();
     if (!isToken(this.method)) throw invalidToken('Method', this.method);
     
@@ -626,6 +659,7 @@ export class ClientRequest extends OutgoingMessage {
     this._timeoutHandle = null;
     this._dispatchStarted = false;
     this._requestUrl = buildRequestUrl(options, this.hostname);
+    this._tlsOptions = this.protocol === 'https:' ? requestTlsOptions(options, this.agent) : undefined;
     this._closeEmitted = false;
     this._timedOut = false;
     this._socket = null;
@@ -679,6 +713,7 @@ export class ClientRequest extends OutgoingMessage {
       headers: buildRequestHeadersObject(this._headers),
       redirect: 'manual',
       [rawResponse]: true,
+      [tlsOptions]: this._tlsOptions,
       signal: this._controller ? this._controller.signal : undefined
     };
 
@@ -717,10 +752,11 @@ export class ClientRequest extends OutgoingMessage {
   _dispatchUpgrade() {
     const connectOptions = {
       ...this.agent?.options,
+      ...this._tlsOptions,
       host: this.hostname || this.host,
       hostname: this.hostname || this.host,
       port: this.port,
-      servername: this.servername,
+      servername: this._tlsOptions?.servername ?? this.servername,
       ALPNProtocols: this.ALPNProtocols
     };
     const createConnection =

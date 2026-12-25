@@ -185,14 +185,18 @@ export function createServer(options, requestListener) {
   return new Server(options, requestListener);
 }
 
-export function request(input, options, callback) {
+function normalizeRequestArgs(input, options, callback) {
   const [resolvedInput, resolvedOptions] = applyDefaultHttpsProtocol(input, options);
-  return http.request(resolvedInput, resolvedOptions, callback);
+  if (typeof resolvedOptions === 'function') return [resolvedInput, { _defaultAgent: globalAgent }, resolvedOptions];
+  return [resolvedInput, { ...resolvedOptions, _defaultAgent: globalAgent }, callback];
+}
+
+export function request(input, options, callback) {
+  return http.request(...normalizeRequestArgs(input, options, callback));
 }
 
 export function get(input, options, callback) {
-  const [resolvedInput, resolvedOptions] = applyDefaultHttpsProtocol(input, options);
-  return http.get(resolvedInput, resolvedOptions, callback);
+  return http.get(...normalizeRequestArgs(input, options, callback));
 }
 
 export { METHODS, STATUS_CODES } from 'ant:internal/http_metadata';

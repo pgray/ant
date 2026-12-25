@@ -63,7 +63,11 @@ struct ant_http_request_s {
   char *error_message;
   ant_content_decoder_t *decoder;
 
+  struct tls_context_s *tls;
+  bool (*verify_peer)(struct tlsuv_engine_s *engine, void *user_data);
+
   char *host_url;
+  char *tls_host;
   char *method;
   char *path;
   ant_http_header_t *headers;
@@ -107,6 +111,7 @@ static void ant_http_request_free(ant_http_request_t *req) {
   ant_http_headers_free(req->headers);
   free(req->error_message);
   free(req->host_url);
+  free(req->tls_host);
   free(req->method);
   free(req->path);
   free(req->body);
@@ -355,9 +360,17 @@ static ant_http_conn_t *ant_http_conn_new(uv_loop_t *loop, ant_http_host_t *host
   return conn;
 }
 
+static int ant_http_verify_peer(tlsuv_http_t *client, tlsuv_engine_t engine) {
+  ant_http_request_t *req = ((ant_http_conn_t *)client->data)->req;
+  return req && req->verify_peer(engine, req->user_data) ? 0 : UV_EACCES;
+}
+
 static int ant_http_dispatch(ant_http_request_t *req, ant_http_conn_t *conn) {
   conn->req = req;
   req->conn = conn;
+  if (req->tls) tlsuv_http_set_ssl(&conn->client, req->tls);
+  conn->client.tls_host = req->tls_host;
+  if (req->verify_peer) conn->client.verify_peer = ant_http_verify_peer;
   req->reused = conn->client.tr != NULL;
   uv_timer_stop(&conn->idle_timer);
 
@@ -756,11 +769,15 @@ int ant_http_request_start(
   req->raw_body = options->raw_body;
   req->raw_headers = options->raw_headers;
   req->pool = options->pool && !options->pool->closing ? options->pool : NULL;
+  req->tls = options->tls;
+  req->verify_peer = options->verify_peer;
 
   req->host_url = ant_http_build_host_url(&parsed);
   req->path = ant_http_build_path(&parsed);
   req->method = strdup(options->method);
   bool ok = req->host_url && req->path && req->method && ant_http_copy_request_headers(req, options->headers);
+
+  if (ok && options->tls_host) ok = (req->tls_host = strdup(options->tls_host)) != NULL;
 
   if (ok && options->body && options->body_len > 0) {
     req->body = malloc(options->body_len);

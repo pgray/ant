@@ -27,6 +27,8 @@
 #include "modules/http.h"
 #include "modules/request.h"
 #include "modules/response.h"
+#include "modules/tls.h"
+#include "modules/tls_peer.h"
 #include "modules/url.h"
 #include "streams/readable.h"
 #include "modules/content_decoder.h"
@@ -44,6 +46,9 @@ struct fetch_request_s {
   ant_value_t body_stream;
   ant_value_t upload_reader;
   ant_value_t upload_read_promise;
+  ant_value_t tls_options;
+  ant_value_t tls_error;
+  ant_tls_context_wrap_t *tls_context;
   ant_http_request_t *http_req;
   
   int refs;
@@ -90,6 +95,7 @@ static void destroy_fetch_request(fetch_request_t *req) {
   fetch_body_t *body = js_get_native(req->body_holder, FETCH_BODY_NATIVE_TAG);
   if (body) body->req = NULL;
 
+  Ant_TlsContext_Release(req->tls_context);
   Ant_List_Remove(req);
   free(req);
 }
@@ -795,6 +801,7 @@ static void fetch_http_on_body(ant_http_request_t *http_req, const uint8_t *chun
 }
 
 static ant_value_t fetch_transport_reason(fetch_request_t *req, ant_http_result_t result, int error_code, const char *error_message) {
+  if (vtype(req->tls_error) != kTypeUndefined) return req->tls_error;
   if (result == ANT_HTTP_RESULT_ABORTED && req->aborted) {
     ant_value_t signal = request_get_signal(req->js, req->request_obj);
     return abort_signal_get_reason(signal);
@@ -1091,6 +1098,44 @@ static void fetch_http_on_complete(
   fetch_request_release(req);
 }
 
+static bool fetch_http_verify_peer(struct tlsuv_engine_s *engine, void *user_data) {
+  fetch_request_t *req = (fetch_request_t *)user_data;
+  ant_t *js = req->js;
+  if (req->aborted) return false;
+
+  request_data_t *request = request_get_data(req->request_obj);
+  ant_value_t servername = js_get(js, req->tls_options, "servername");
+  const char *hostname = vtype(servername) == kTypeString ? js_getstr(js, servername, NULL) : request->url.hostname;
+
+  ant_value_t error = Ant_TlsPeer_Verify(js, engine, hostname, js_get(js, req->tls_options, "checkServerIdentity"));
+  if (vtype(error) == kTypeUndefined || js_get(js, req->tls_options, "rejectUnauthorized") == Ant_Value_False) return true;
+
+  req->tls_error = error;
+  return false;
+}
+
+// options of node:https: they apply to a connection, so the request gets its own
+static ant_value_t fetch_apply_tls_options(fetch_request_t *req, ant_http_request_options_t *options) {
+  ant_t *js = req->js;
+  if (!is_object_type(req->tls_options)) return Ant_Value_Undefined;
+
+  ant_value_t context = js_get(js, req->tls_options, "secureContext");
+  if (vtype(context) != kTypeUndefined && !req->tls_context) {
+    req->tls_context = Ant_TlsContext_Retain(context);
+    if (!req->tls_context) return fetch_type_error(js, "Invalid TLS secure context");
+  }
+
+  ant_value_t servername = js_get(js, req->tls_options, "servername");
+  ant_value_t check_identity = js_get(js, req->tls_options, "checkServerIdentity");
+  bool insecure = js_get(js, req->tls_options, "rejectUnauthorized") == Ant_Value_False;
+
+  options->pool = NULL;
+  options->tls = Ant_TlsContext_Get(req->tls_context);
+  if (vtype(servername) == kTypeString) options->tls_host = js_getstr(js, servername, NULL);
+  if (is_callable(check_identity) || insecure) options->verify_peer = fetch_http_verify_peer;
+  return Ant_Value_Undefined;
+}
+
 void fetch_start_http(fetch_request_t *req) {
   request_data_t *request = request_get_data(req->request_obj);
   
@@ -1150,6 +1195,15 @@ void fetch_start_http(fetch_request_t *req) {
   
   if (!req->js->http_pool) req->js->http_pool = ant_http_pool_create(req->js->loop);
   options.pool = req->js->http_pool;
+
+  ant_value_t tls = fetch_apply_tls_options(req, &options);
+  if (is_err(tls)) {
+    ant_http_headers_free(headers);
+    free(url);
+    fetch_reject(req, tls);
+    fetch_request_release(req);
+    return;
+  }
   
   req->network_encoded_length = 0;
   req->network_request_id = ant_inspector_network_request(
@@ -1240,6 +1294,8 @@ ant_value_t ant_fetch(ant_params_t) {
   req->body_stream = Ant_Value_Undefined;
   req->upload_reader = Ant_Value_Undefined;
   req->upload_read_promise = Ant_Value_Undefined;
+  req->tls_options = is_object_type(init) ? js_get_sym(js, init, js->builtins.fetch_tls_options) : Ant_Value_Undefined;
+  req->tls_error = Ant_Value_Undefined;
   req->raw_response = is_object_type(init) && js_get_sym(js, init, js->builtins.fetch_raw_response) == Ant_Value_True;
   req->refs = 1;
   Ant_List_Insert(&js->fetch_requests, req);
@@ -1264,11 +1320,13 @@ ant_value_t ant_fetch(ant_params_t) {
 ant_value_t internal_fetch_library(ant_t *js) {
   ant_value_t lib = Ant_Object_CreateBare(js);
   js_set(js, lib, "rawResponse", js->builtins.fetch_raw_response);
+  js_set(js, lib, "tlsOptions", js->builtins.fetch_tls_options);
   return lib;
 }
 
 void init_fetch_module(ant_t *js) {
   js->builtins.fetch_raw_response = js_mksym(js, "rawResponse");
+  js->builtins.fetch_tls_options = js_mksym(js, "tlsOptions");
   js_set(js, js->global, "fetch", Ant_Function_CreateEx(ant_fetch, 1, CFUNC_HAS_PROTOTYPE));
 }
 
@@ -1292,6 +1350,8 @@ void gc_mark_fetch(ant_t *js, gc_mark_fn mark) {
     mark(js, req->abort_listener);
     mark(js, req->upload_reader);
     mark(js, req->upload_read_promise);
+    mark(js, req->tls_options);
+    mark(js, req->tls_error);
 
     // only its consumer can resume a paused body
     if (Ant_Http_RequestPaused(req->http_req)) continue;

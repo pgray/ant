@@ -1,0 +1,218 @@
+diff --git a/include/tlsuv/http.h b/include/tlsuv/http.h
+--- a/include/tlsuv/http.h
++++ b/include/tlsuv/http.h
+@@ -172,6 +172,12 @@
+     tls_context *tls;
+     tlsuv_engine_t engine;
+ 
++    // Name for SNI and the certificate check, NULL for the host of the URL. Not owned by the client.
++    const char *tls_host;
++    // Replaces the certificate check: runs after each handshake, before any request is sent.
++    // A result other than 0 fails the connection.
++    int (*verify_peer)(struct tlsuv_http_s *clt, tlsuv_engine_t engine);
++
+     um_header_list headers;
+ 
+     int connected;
+diff --git a/include/tlsuv/tls_engine.h b/include/tlsuv/tls_engine.h
+--- a/include/tlsuv/tls_engine.h
++++ b/include/tlsuv/tls_engine.h
+@@ -215,6 +215,20 @@
+     void (*set_alpn_select_cb)(tlsuv_engine_t self, tlsuv_alpn_select_cb cb, void *ctx);
+     const char *(*get_server_name)(tlsuv_engine_t self);
+     void (*set_client_auth)(tlsuv_engine_t self, int enabled);
++
++    /**
++     * Client engine created without a host name, before its handshake: sends [host] as SNI and completes the
++     * handshake whatever the result of the certificate checks is. The owner must check the peer
++     * (see get_peer_chain()) before it sends or accepts any data.
++     */
++    void (*defer_verify)(tlsuv_engine_t self, const char *host);
++
++    /**
++     * Certificate chain of the peer after the handshake (STACK_OF(X509) *), its own certificate first, completed
++     * from the trust store. Owned by the engine, NULL if there is none. [verify_result] is the result of the chain
++     * verification (X509_V_*); it does not cover the host name if the verification was deferred.
++     */
++    void *(*get_peer_chain)(tlsuv_engine_t self, long *verify_result);
+ };
+ 
+ typedef struct tls_context_s tls_context;
+diff --git a/include/tlsuv/tlsuv.h b/include/tlsuv/tlsuv.h
+--- a/include/tlsuv/tlsuv.h
++++ b/include/tlsuv/tlsuv.h
+@@ -213,6 +213,7 @@
+     tlsuv_stream_alpn_cb alpn_cb;
+     int in_server_name_cb;
+     int no_client_auth;
++    int defer_verify; // see tlsuv_engine_s::defer_verify()
+ };
+ 
+ int tlsuv_stream_resolve_server_name(tlsuv_stream_t *clt, tls_context *tls, int status);
+diff --git a/src/boringssl/engine.c b/src/boringssl/engine.c
+--- a/src/boringssl/engine.c
++++ b/src/boringssl/engine.c
+@@ -107,6 +107,9 @@
+     // kc_key_method. Holds a reference, it keeps the keychain handle alive.
+     EVP_PKEY* kc_pkey;
+ 
++    // certificates found by the last chain verification, the peer's own first
++    STACK_OF(X509)* peer_chain;
++
+     unsigned long error;
+ };
+ 
+@@ -188,6 +191,24 @@
+ static const char* get_server_name(tlsuv_engine_t self);
+ static void set_client_auth(tlsuv_engine_t self, int enabled);
+ 
++static void defer_verify(tlsuv_engine_t self, const char* host) {
++    struct openssl_engine* e = (struct openssl_engine*)self;
++    ASN1_OCTET_STRING* host_ip = a2i_IPADDRESS(host);
++    if (host_ip != NULL) {
++        ASN1_OCTET_STRING_free(host_ip);
++    } else {
++        SSL_set_tlsext_host_name(e->ssl, host);
++    }
++    // the chain is still checked, get_peer_chain() tells the result
++    SSL_set_verify(e->ssl, SSL_VERIFY_NONE, SSL_get_verify_callback(e->ssl));
++}
++
++static void* get_peer_chain(tlsuv_engine_t self, long* verify_result) {
++    struct openssl_engine* e = (struct openssl_engine*)self;
++    *verify_result = SSL_get_verify_result(e->ssl);
++    return e->peer_chain;
++}
++
+ static BIO_METHOD* BIO_s_engine(void);
+ 
+ static tls_context openssl_context_api = {
+@@ -232,6 +253,8 @@
+     .set_alpn_select_cb = set_alpn_select_cb,
+     .get_server_name = get_server_name,
+     .set_client_auth = set_client_auth,
++    .defer_verify = defer_verify,
++    .get_peer_chain = get_peer_chain,
+ };
+ 
+ int configure_boringssl() {
+@@ -679,7 +702,13 @@
+ 
+ static int chain_verify_cb(X509_STORE_CTX* st, void* arg) {
+     (void)arg;
+-    if (X509_verify_cert(st) <= 0) return 0;
++    int verified = X509_verify_cert(st);
++
++    SSL* ssl = X509_STORE_CTX_get_ex_data(st, SSL_get_ex_data_X509_STORE_CTX_idx());
++    struct openssl_engine* e = SSL_get_app_data(ssl);
++    sk_X509_pop_free(e->peer_chain, X509_free);
++    e->peer_chain = X509_STORE_CTX_get1_chain(st);
++    if (verified <= 0) return 0;
+ 
+     STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(st);
+     for (size_t i = 0; i < sk_X509_num(chain); i++) {
+@@ -687,6 +716,8 @@
+         X509_STORE_CTX_set_error(st, X509_V_ERR_CERT_REVOKED);
+         return 0;
+     }
++    // a verify callback may have accepted an error that is still recorded
++    X509_STORE_CTX_set_error(st, X509_V_OK);
+     return 1;
+ }
+ 
+@@ -1312,6 +1343,7 @@
+ static void tls_free(tlsuv_engine_t self) {
+     struct openssl_engine* e = (struct openssl_engine*)self;
+     SSL_free(e->ssl);
++    sk_X509_pop_free(e->peer_chain, X509_free);
+     EVP_PKEY_free(e->kc_pkey);
+ 
+     if (e->alpn) {
+diff --git a/src/http.c b/src/http.c
+--- a/src/http.c
++++ b/src/http.c
+@@ -443,6 +443,13 @@
+ 
+     uv_timer_stop(c->conn_timer);
+ 
++    if (status == 0 && c->verify_peer && c->verify_peer(c, s->tls_engine) != 0) {
++        status = UV_EACCES;
++    }
++    if (c->tr != (uv_handle_t*)s) {
++        return; // closed by the callback
++    }
++
+     if (status < 0) {
+         // a failed handshake is always UV_ECONNABORTED: the engine knows why (e.g. the certificate is not trusted).
+         // the stream (and its engine) is released on its close callback, after the requests are failed below
+@@ -496,7 +503,8 @@
+         // set close callback now incase it is needed when the connection fails
+         c->tr_close = (void (*)(uv_handle_t *, uv_close_cb)) tlsuv_stream_close;
+         c->tr_write = tls_write_shim;
+-        tlsuv_stream_set_hostname(s, c->host);
++        tlsuv_stream_set_hostname(s, c->tls_host ? c->tls_host : c->host);
++        s->defer_verify = c->verify_peer != NULL;
+ 
+         uv_connect_t *cr = tlsuv__calloc(1, sizeof(*cr));
+         cr->data = c;
+diff --git a/src/openssl/engine.c b/src/openssl/engine.c
+--- a/src/openssl/engine.c
++++ b/src/openssl/engine.c
+@@ -134,6 +134,24 @@
+ 
+ static const char* get_server_name(tlsuv_engine_t self);
+ static void set_client_auth(tlsuv_engine_t self, int enabled);
++static void defer_verify(tlsuv_engine_t self, const char *host) {
++    struct openssl_engine *e = (struct openssl_engine *)self;
++    ASN1_OCTET_STRING *host_ip = a2i_IPADDRESS(host);
++    if (host_ip != NULL) {
++        ASN1_OCTET_STRING_free(host_ip);
++    } else {
++        SSL_set_tlsext_host_name(e->ssl, host);
++    }
++    // the chain is still checked, get_peer_chain() tells the result
++    SSL_set_verify(e->ssl, SSL_VERIFY_NONE, SSL_get_verify_callback(e->ssl));
++}
++
++static void *get_peer_chain(tlsuv_engine_t self, long *verify_result) {
++    struct openssl_engine *e = (struct openssl_engine *)self;
++    *verify_result = SSL_get_verify_result(e->ssl);
++    return SSL_get0_verified_chain(e->ssl);
++}
++
+ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                           const unsigned char *in, unsigned int inlen, void *arg);
+ static int tls_get_peer_cert(tlsuv_engine_t self, tlsuv_certificate_t *cert);
+@@ -236,6 +254,8 @@
+         .set_alpn_select_cb = set_alpn_select_cb,
+         .get_server_name = get_server_name,
+         .set_client_auth = set_client_auth,
++        .defer_verify = defer_verify,
++        .get_peer_chain = get_peer_chain,
+         .get_peer_cert = tls_get_peer_cert,
+ };
+ 
+@@ -736,6 +756,8 @@
+         X509_STORE_CTX_set_error(st, X509_V_ERR_CERT_REVOKED);
+         return 0;
+     }
++    // a verify callback may have accepted an error that is still recorded
++    X509_STORE_CTX_set_error(st, X509_V_OK);
+     return 1;
+ }
+ 
+diff --git a/src/tlsuv.c b/src/tlsuv.c
+--- a/src/tlsuv.c
++++ b/src/tlsuv.c
+@@ -419,7 +419,10 @@
+         if (server) {
+             clt->tls_engine = clt->tls->new_server_engine ? clt->tls->new_server_engine(clt->tls) : NULL;
+         } else {
+-            clt->tls_engine = clt->tls->new_engine(clt->tls, clt->host);
++            clt->tls_engine = clt->tls->new_engine(clt->tls, clt->defer_verify ? NULL : clt->host);
++        }
++        if (clt->defer_verify && clt->tls_engine && clt->tls_engine->defer_verify) {
++            clt->tls_engine->defer_verify(clt->tls_engine, clt->host);
+         }
+         if (clt->tls_engine == NULL) {
+             TLS_LOG(ERR, "failed to create TLS engine");

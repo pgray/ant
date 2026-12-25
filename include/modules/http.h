@@ -22,6 +22,9 @@ typedef enum {
   ANT_HTTP_RESULT_PROTOCOL_ERROR,
 } ant_http_result_t;
 
+struct tls_context_s;
+struct tlsuv_engine_s;
+
 typedef struct {
   const char *method;
   const char *url;
@@ -32,6 +35,12 @@ typedef struct {
   bool raw_body;
   bool raw_headers;
   struct ant_http_pool *pool;
+
+  // these apply to a new connection: a request that sets any of them must not use a pool
+  struct tls_context_s *tls;
+  const char *tls_host;
+  bool (*verify_peer)(struct tlsuv_engine_s *engine, void *user_data);
+
 } ant_http_request_options_t;
 
 typedef struct {
