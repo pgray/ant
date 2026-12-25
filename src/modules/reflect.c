@@ -8,6 +8,7 @@
 #include "internal.h"
 #include "silver/call.h"
 
+#include "modules/buffer.h"
 #include "modules/proxy.h"
 #include "modules/reflect.h"
 
@@ -259,7 +260,7 @@ static ant_value_t reflect_prevent_extensions(ant_params_t) {
   if (is_proxy(js_as_obj(target))) return js_proxy_prevent_extensions(js, js_as_obj(target));
 
   ant_object_t *obj = js_obj_ptr(js_as_obj(target));
-  if (!obj) return Ant_Value_False;
+  if (!obj || buffer_view_length_varies(js_as_obj(target))) return Ant_Value_False;
   if (!Ant_Array_UnshareValue(js, js_as_obj(target))) return js_mkerr(js, "oom");
   obj->flags.extensible = 0;
   

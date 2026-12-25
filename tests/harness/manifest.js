@@ -812,6 +812,7 @@ export function targets() {
     'test_require_builtin_cache.cjs',
     'test_reserved_enum.cjs',
     'test_resizable_arraybuffer.cjs',
+    'test_resizable_view_integrity.cjs',
     'test_response_constructor_fast_path.cjs',
     'test_return_for_await_close.cjs',
     'test_return_for_of_close.cjs',

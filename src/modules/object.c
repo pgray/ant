@@ -545,6 +545,10 @@ static __attribute__((noinline)) ant_value_t object_integrity_view(ant_t *js, an
   return js_cfunc_lookup_promoted(js, obj);
 }
 
+static __attribute__((noinline, cold)) ant_value_t object_resizable_view_error(ant_t *js, const char *verb) {
+  return js_mkerr_typed(js, JS_ERR_TYPE, "Cannot %s array buffer views over a resizable buffer", verb);
+}
+
 typedef enum {
   INTEGRITY_ORDINARY,
   INTEGRITY_VIEW,
@@ -555,7 +559,7 @@ typedef enum {
 static __attribute__((noinline)) integrity_kind_t object_integrity_kind(ant_value_t obj, const ant_object_t *ptr) {
   if (ptr->flags.is_exotic) {
     TypedArrayData *view = buffer_get_typedarray_data(obj);
-    if (view) return view->length > 0 ? INTEGRITY_VIEW_ELEMENTS : INTEGRITY_VIEW;
+    if (view) return Ant_Buffer_ViewIsLive(view) && view->length > 0 ? INTEGRITY_VIEW_ELEMENTS : INTEGRITY_VIEW;
   }
   
   if (ptr->flags.extensible || !js_check_brand(obj, BRAND_MODULE_NAMESPACE)) return INTEGRITY_ORDINARY;
@@ -570,7 +574,7 @@ static __attribute__((noinline)) integrity_kind_t object_integrity_kind(ant_valu
 }
 
 static __attribute__((noinline)) ant_value_t object_view_integrity(const ant_object_t *ptr, integrity_kind_t kind, bool frozen) {
-  if (frozen && kind == INTEGRITY_VIEW_ELEMENTS) return Ant_Value_False;
+  if (kind == INTEGRITY_VIEW_ELEMENTS) return Ant_Value_False;
 
   uint32_t count = ptr->shape ? ant_shape_count(ptr->shape) : 0;
   for (uint32_t i = 0; i < count; i++) {
@@ -678,6 +682,8 @@ ant_value_t builtin_object_freeze(ant_params_t) {
   if (!ptr || !ptr->shape) return obj;
   if (__builtin_expect((ptr->flags.raw & (ANT_OBJECT_FLAG_EXOTIC | ANT_OBJECT_FLAG_EXTENSIBLE)) != ANT_OBJECT_FLAG_EXTENSIBLE, 0)) {
     integrity_kind_t kind = object_integrity_kind(target, ptr);
+    if (kind == INTEGRITY_VIEW_ELEMENTS || kind == INTEGRITY_VIEW)
+      if (buffer_view_length_varies(target)) return object_resizable_view_error(js, "freeze");
     if (kind >= INTEGRITY_VIEW_ELEMENTS) return object_exotic_integrity_error(js, ptr, kind, "freeze");
   }
   if (!Ant_Array_Unshare(js, ptr)) return js_mkerr(js, "oom");
@@ -724,6 +730,7 @@ ant_value_t builtin_object_seal(ant_params_t) {
   ant_object_t *ptr = js_obj_ptr(as_obj);
   if (!ptr || !ptr->shape) return obj;
   if (__builtin_expect(ptr->flags.is_exotic, 0)) {
+    if (buffer_view_length_varies(target)) return object_resizable_view_error(js, "seal");
     if (object_integrity_kind(target, ptr) == INTEGRITY_VIEW_ELEMENTS)
       return object_exotic_integrity_error(js, ptr, INTEGRITY_VIEW_ELEMENTS, "seal");
   }
@@ -1222,6 +1229,7 @@ static ant_value_t builtin_object_preventExtensions(ant_params_t) {
   }
   
   ant_object_t *ptr = js_obj_ptr(as_obj);
+  if (buffer_view_length_varies(as_obj)) return object_resizable_view_error(js, "prevent extensions of");
   if (!Ant_Array_UnshareValue(js, as_obj)) return js_mkerr(js, "oom");
   if (ptr) ptr->flags.extensible = 0;
   return obj;
