@@ -40,6 +40,8 @@ struct ant_http_conn {
   ant_http_host_t *host;
   ant_http_request_t *req;
   ant_http_conn_t *next;
+  uv_alloc_cb alloc_cb;
+  uv_read_cb read_cb;
   int open_handles;
   bool closing;
 };
@@ -81,6 +83,7 @@ struct ant_http_request_s {
   bool reused;
   bool retried;
   bool got_response;
+  bool paused;
 };
 
 static void ant_http_resp_cb(tlsuv_http_resp_t *resp, void *data);
@@ -480,6 +483,22 @@ static void ant_http_done_cb(uv_check_t *check) {
   uv_close((uv_handle_t *)check, ant_http_done_closed);
 }
 
+static int ant_http_conn_set_reading(ant_http_conn_t *conn, bool reading) {
+  uv_stream_t *stream = (uv_stream_t *)conn->client.tr;
+  if (!stream) return UV_ENOTCONN;
+
+  if (!reading) {
+    conn->alloc_cb = stream->alloc_cb;
+    conn->read_cb = stream->read_cb;
+  }
+
+  if (conn->client.ssl) return reading
+    ? tlsuv_stream_read_start((tlsuv_stream_t *)stream, conn->alloc_cb, conn->read_cb)
+    : tlsuv_stream_read_stop((tlsuv_stream_t *)stream);
+
+  return reading ? uv_read_start(stream, conn->alloc_cb, conn->read_cb) : uv_read_stop(stream);
+}
+
 static void ant_http_finish(ant_http_request_t *req, int error_code, const char *error_message) {
   if (!req || req->completed) return;
   req->completed = true;
@@ -500,7 +519,9 @@ static void ant_http_finish(ant_http_request_t *req, int error_code, const char 
     req->conn = NULL;
     if (req->req) req->req->data = NULL;
     req->req = NULL;
-    if (error_code != 0 || !conn->host) ant_http_conn_close(conn);
+    bool reusable = error_code == 0 && conn->host;
+    if (reusable && req->paused) reusable = ant_http_conn_set_reading(conn, true) == 0;
+    if (!reusable) ant_http_conn_close(conn);
     else ant_http_conn_release(conn);
   }
 
@@ -624,6 +645,17 @@ void ant_http_request_abort(ant_http_request_t *req) {
   if (!req || req->completed) return;
   req->canceled = true;
   ant_http_finish(req, UV_ECANCELED, "request aborted");
+}
+
+void Ant_Http_RequestSetPaused(ant_http_request_t *req, bool paused) {
+  if (!req || req->completed || req->canceled || !req->conn || req->paused == paused) return;
+  int rc = ant_http_conn_set_reading(req->conn, !paused);
+  if (rc == 0) req->paused = paused;
+  else if (!paused) ant_http_finish(req, rc, uv_strerror(rc));
+}
+
+bool Ant_Http_RequestPaused(const ant_http_request_t *req) {
+  return req && req->paused && !req->completed && !req->canceled;
 }
 
 int ant_http_request_write(ant_http_request_t *req, const uint8_t *chunk, size_t len) {

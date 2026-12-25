@@ -35,6 +35,7 @@ GC_MODULE_MARK(inspector)
 #endif
 
 #ifdef GC_MODULE_WEAK
+GC_MODULE_WEAK(fetch)
 GC_MODULE_WEAK(napi)
 GC_MODULE_WEAK(message_port)
 #ifdef ANT_HAVE_WASM

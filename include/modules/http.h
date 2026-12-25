@@ -76,6 +76,10 @@ int ant_http_request_cancel(ant_http_request_t *req);
 void ant_http_request_abort(ant_http_request_t *req);
 int ant_http_request_write(ant_http_request_t *req, const uint8_t *chunk, size_t len);
 
+// a paused request reads nothing, notices no disconnect and does not keep the loop alive
+void Ant_Http_RequestSetPaused(ant_http_request_t *req, bool paused);
+bool Ant_Http_RequestPaused(const ant_http_request_t *req);
+
 void ant_http_request_end(ant_http_request_t *req);
 void ant_http_headers_free(ant_http_header_t *headers);
 

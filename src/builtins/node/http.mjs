@@ -21,6 +21,7 @@ import {
 
 const EMPTY_BUFFER = Buffer.alloc(0);
 const MAX_JOINED_WRITE = 64 * 1024;
+const HIGH_WATER_MARK = 64 * 1024;
 const CONTINUE_EXPRESSION = /(?:^|\W)100-continue(?:$|\W)/i;
 const INVALID_PATH_CHAR = /[^\u0021-\u00ff]/;
 
@@ -149,6 +150,8 @@ function makeSocketState(server, socket) {
     paused: false,
     closed: false,
     upgradeEvent: null,
+    watchingDrain: false,
+    queuedBytes: 0,
     keepAliveTimer: null,
     active: false,
     awaitingHead: true,
@@ -695,7 +698,7 @@ export class ClientRequest extends OutgoingMessage {
           this._emitClose();
         });
 
-        this.emit('response', incoming);
+        if (!this.emit('response', incoming)) incoming.resume();
       })
       .catch(error => {
         this._clearTimeoutTimer();
@@ -1016,6 +1019,32 @@ IncomingMessage.prototype._responseToClose = null;
 IncomingMessage.prototype._bodyPushed = false;
 IncomingMessage.prototype.upgrade = false;
 
+function emitResponseDrain(state) {
+  const res = state.activeResponse;
+  if (!res || !res._needDrain) return;
+  res._needDrain = false;
+  res.emit('drain');
+}
+
+function watchSocketDrain(state) {
+  if (state.watchingDrain) return;
+  state.watchingDrain = true;
+  state.socket.on('drain', () => emitResponseDrain(state));
+}
+
+function writeSocket(state, chunk) {
+  const { socket } = state;
+  if (!socket.encrypted) return socket.write(chunk);
+
+  // TLS sockets report no backpressure, only when each write has been flushed
+  state.queuedBytes += chunk.length;
+  socket.write(chunk, () => {
+    state.queuedBytes -= chunk.length;
+    if (state.queuedBytes === 0) emitResponseDrain(state);
+  });
+  return state.queuedBytes < HIGH_WATER_MARK;
+}
+
 function emitResponseClose(res) {
   res._emitClose();
 }
@@ -1076,6 +1105,10 @@ export class ServerResponse extends EventEmitter {
     this.destroyed = true;
     if (this.socket && !this.socket.destroyed) this.socket.destroy(error);
     return this;
+  }
+
+  get writableNeedDrain() {
+    return !this.destroyed && !this.finished && this._needDrain;
   }
 
   get _header() {
@@ -1227,9 +1260,12 @@ export class ServerResponse extends EventEmitter {
     }
 
     const length = parts.reduce((total, part) => total + part.length, 0);
-    if (length === 0) return;
-    if (parts.length > 1 && length <= MAX_JOINED_WRITE) this.socket.write(Buffer.concat(parts, length));
-    else for (const part of parts) if (part.length > 0) this.socket.write(part);
+    if (length === 0) return true;
+    if (parts.length > 1 && length <= MAX_JOINED_WRITE) return writeSocket(this._socketState, Buffer.concat(parts, length));
+
+    let accepted = true;
+    for (const part of parts) if (part.length > 0) accepted = writeSocket(this._socketState, part);
+    return accepted;
   }
 
   flushHeaders() {
@@ -1253,9 +1289,13 @@ export class ServerResponse extends EventEmitter {
     if (typeof encoding === 'function') callback = encoding;
     if (!this.headersSent) this.writeHead(this.statusCode, this.statusMessage, null, 0);
 
-    this._send(this._chunked && body.length > 0 ? httpWriter.writeChunk(body) : body);
+    const accepted = this._send(this._chunked && body.length > 0 ? httpWriter.writeChunk(body) : body);
+    if (!accepted) {
+      this._needDrain = true;
+      watchSocketDrain(this._socketState);
+    }
     if (typeof callback === 'function') callback();
-    return true;
+    return accepted;
   }
 
   end(chunk, encoding, callback) {
@@ -1309,6 +1349,7 @@ export class ServerResponse extends EventEmitter {
 }
 
 ServerResponse.prototype.destroyed = false;
+ServerResponse.prototype._needDrain = false;
 ServerResponse.prototype.closed = false;
 
 export class Server extends net.Server {

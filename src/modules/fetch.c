@@ -38,7 +38,6 @@ struct fetch_request_s {
   ant_t *js;
   ant_value_t promise;
   ant_value_t request_obj;
-  ant_value_t response_obj;
   ant_value_t abort_listener;
   ant_value_t body_cancel;
   ant_value_t body_holder;
@@ -72,6 +71,7 @@ typedef struct {
   fetch_request_t *req;
   ant_content_decoder_t *decoder;
   uint8_t *scratch;
+  bool encoded;
   bool pumping;
 } fetch_body_t;
 
@@ -196,18 +196,19 @@ static void fetch_reject(fetch_request_t *req, ant_value_t reason) {
   if (!req->settled) {
     req->settled = true;
     js_reject_promise(req->js, req->promise, reason);
+    req->promise = Ant_Value_Undefined;
   }
 
   fetch_cancel_request_body(req, reason);
-  if (is_object_type(req->response_obj)) fetch_error_response_body(req, reason);
+  if (req->response_started) fetch_error_response_body(req, reason);
 }
 
 static void fetch_resolve(fetch_request_t *req, ant_value_t response_obj) {
   if (!req || req->settled) return;
   req->settled = true;
   req->response_started = true;
-  req->response_obj = response_obj;
   js_resolve_promise(req->js, req->promise, response_obj);
+  req->promise = Ant_Value_Undefined;
 }
 
 static bool fetch_is_http_url(const char *url) {
@@ -614,9 +615,18 @@ static void fetch_body_pump(ant_t *js, fetch_body_t *body, ant_value_t controlle
   }
 }
 
+static void fetch_body_update_flow(fetch_body_t *body, ant_value_t controller) {
+  if (!body->req || !body->req->http_req) return;
+  bool drained = body->encoded && !body->decoder;
+  Ant_Http_RequestSetPaused(body->req->http_req, !drained && !rs_controller_wants_chunk(controller));
+}
+
 static ant_value_t fetch_response_body_pull(ant_params_t) {
   fetch_body_t *body = js_get_native(js_get_slot(call_func, SLOT_DATA), FETCH_BODY_NATIVE_TAG);
-  if (body && nargs > 0) fetch_body_pump(js, body, args[0]);
+  if (!body || nargs == 0) return Ant_Value_Undefined;
+
+  fetch_body_pump(js, body, args[0]);
+  fetch_body_update_flow(body, args[0]);
   return Ant_Value_Undefined;
 }
 
@@ -624,8 +634,9 @@ static ant_value_t fetch_body_stream_create(ant_t *js, fetch_request_t *req, ant
   fetch_body_t *body = calloc(1, sizeof(*body));
   if (!body) return Ant_Error_CreateOutOfMemory(js);
 
-  body->decoder = Ant_ContentDecoder_Create(encoding);
-  if (!body->decoder) {
+  body->encoded = encoding != ANT_CONTENT_ENCODING_NONE;
+  if (body->encoded) body->decoder = Ant_ContentDecoder_Create(encoding);
+  if (body->encoded && !body->decoder) {
     free(body);
     return Ant_Error_CreateOutOfMemory(js);
   }
@@ -718,9 +729,7 @@ static void fetch_http_on_response(ant_http_request_t *http_req, const ant_http_
     : ANT_CONTENT_ENCODING_NONE;
 
   req->body_cancel = js_heavy_mkfun_native(js, fetch_response_body_cancel, req, FETCH_REQUEST_NATIVE_TAG);
-  stream = encoding == ANT_CONTENT_ENCODING_NONE
-    ? rs_create_stream(js, Ant_Value_Undefined, req->body_cancel, 1.0)
-    : fetch_body_stream_create(js, req, encoding);
+  stream = fetch_body_stream_create(js, req, encoding);
 
   if (is_err(stream)) {
     fetch_reject(req, stream);
@@ -751,9 +760,15 @@ static void fetch_http_on_response(ant_http_request_t *http_req, const ant_http_
 }
 
 static void fetch_body_receive(
-  fetch_request_t *req, fetch_body_t *body, ant_value_t controller, const uint8_t *chunk, size_t len
+  ant_t *js, fetch_body_t *body, ant_value_t controller, const uint8_t *chunk, size_t len
 ) {
-  ant_t *js = req->js;
+  if (!body->encoded) {
+    ant_value_t value = fetch_create_chunk(js, chunk, len);
+    ant_value_t queued = is_err(value) ? value : rs_controller_enqueue(js, controller, value);
+    if (is_err(queued)) fetch_body_fail(js, body, controller, queued);
+    return;
+  }
+
   if (!body->decoder) return;
   if (Ant_ContentDecoder_Push(body->decoder, chunk, len)) fetch_body_pump(js, body, controller);
   else fetch_body_fail(js, body, controller, Ant_Error_CreateOutOfMemory(js));
@@ -763,38 +778,20 @@ static void fetch_http_on_body(ant_http_request_t *http_req, const uint8_t *chun
   fetch_request_t *req = (fetch_request_t *)user_data;
   ant_t *js = req->js;
   
-  ant_value_t stream = 0;
-  ant_value_t controller = 0;
-  ant_value_t value = 0;
-  ant_value_t step = 0;
-
-  if (req->aborted || !is_object_type(req->response_obj)) return;
+  if (req->aborted || !req->response_started) return;
   req->network_encoded_length += len;
 
   ant_inspector_network_append_response_body(req->network_request_id, chunk, len);
 
-  stream = req->body_stream;
-  if (!rs_is_stream(stream)) return;
-
-  controller = rs_stream_controller(js, stream);
   fetch_body_t *body = fetch_body_of(req);
-  if (body) {
-    fetch_body_receive(req, body, controller, chunk, len);
-    return;
-  }
+  if (!body || !rs_is_stream(req->body_stream)) return;
 
-  value = fetch_create_chunk(js, chunk, len);
-  if (is_err(value)) {
-    fetch_error_response_body(req, value);
-    ant_http_request_cancel(http_req);
-    return;
-  }
+  GC_ROOT_SCOPE(root_mark, js);
+  ant_value_t controller = rs_stream_controller(js, req->body_stream);
+  GC_ROOT_PIN(js, controller);
 
-  step = rs_controller_enqueue(js, controller, value);
-  if (is_err(step)) {
-    fetch_error_response_body(req, step);
-    ant_http_request_cancel(http_req);
-  }
+  fetch_body_receive(js, body, controller, chunk, len);
+  fetch_body_update_flow(body, controller);
 }
 
 static ant_value_t fetch_transport_reason(fetch_request_t *req, ant_http_result_t result, int error_code, const char *error_message) {
@@ -1070,19 +1067,19 @@ static void fetch_http_on_complete(
     );
     
     reason = fetch_transport_reason(req, result, error_code, error_message);
-    if (is_object_type(req->response_obj)) fetch_error_response_body(req, reason);
+    if (req->response_started) fetch_error_response_body(req, reason);
     else fetch_reject(req, reason);
     
     fetch_request_release(req);
     return;
   }
 
-  if (is_object_type(req->response_obj)) {
+  if (req->response_started) {
     fetch_body_t *body = fetch_body_of(req);
     stream = req->body_stream;
-    if (rs_is_stream(stream)) {
+    if (body && rs_is_stream(stream)) {
       controller = rs_stream_controller(js, stream);
-      if (!body) rs_controller_close(js, controller);
+      if (!body->encoded) rs_controller_close(js, controller);
       else if (body->decoder) {
         Ant_ContentDecoder_End(body->decoder);
         fetch_body_pump(js, body, controller);
@@ -1237,7 +1234,6 @@ ant_value_t ant_fetch(ant_params_t) {
   req->js = js;
   req->promise = promise;
   req->request_obj = request_obj;
-  req->response_obj = Ant_Value_Undefined;
   req->abort_listener = Ant_Value_Undefined;
   req->body_cancel = Ant_Value_Undefined;
   req->body_holder = Ant_Value_Undefined;
@@ -1284,19 +1280,36 @@ void cleanup_fetch_module(ant_t *js) {
 }
 
 int has_pending_fetches(ant_t *js) {
-  return js->fetch_requests != NULL;
+  for (fetch_request_t *req = js->fetch_requests; req; req = req->next)
+    if (!Ant_Http_RequestPaused(req->http_req)) return true;
+  return false;
 }
 
 void gc_mark_fetch(ant_t *js, gc_mark_fn mark) {
   for (fetch_request_t *req = js->fetch_requests; req; req = req->next) {
     mark(js, req->promise);
     mark(js, req->request_obj);
-    mark(js, req->response_obj);
     mark(js, req->abort_listener);
+    mark(js, req->upload_reader);
+    mark(js, req->upload_read_promise);
+
+    // only its consumer can resume a paused body
+    if (Ant_Http_RequestPaused(req->http_req)) continue;
     mark(js, req->body_cancel);
     mark(js, req->body_holder);
     mark(js, req->body_stream);
-    mark(js, req->upload_reader);
-    mark(js, req->upload_read_promise);
+  }
+}
+
+void gc_clear_fetch_weak_refs(ant_t *js, gc_weak_key_alive_fn alive) {
+  for (fetch_request_t *req = js->fetch_requests; req; req = req->next) {
+    if (!Ant_Http_RequestPaused(req->http_req) || alive(js, req->body_stream)) continue;
+
+    js_clear_native(req->body_cancel, FETCH_REQUEST_NATIVE_TAG);
+    fetch_body_of(req)->req = NULL;
+    req->body_cancel = Ant_Value_Undefined;
+    req->body_holder = Ant_Value_Undefined;
+    req->body_stream = Ant_Value_Undefined;
+    ant_http_request_cancel(req->http_req);
   }
 }
