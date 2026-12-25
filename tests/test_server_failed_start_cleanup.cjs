@@ -1,5 +1,16 @@
 const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
 const net = require('node:net');
+
+// Have glibc overwrite freed memory, so that touching a freed server crashes.
+if (!process.env.MALLOC_PERTURB_) {
+  const { status, signal } = spawnSync(process.execPath, [__filename], {
+    env: { ...process.env, MALLOC_PERTURB_: '165' },
+    stdio: 'inherit',
+  });
+  assert.strictEqual(signal, null);
+  process.exit(status);
+}
 
 const holder = net.createServer();
 holder.listen(0, '127.0.0.1', async () => {
