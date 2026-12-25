@@ -656,6 +656,8 @@ void init_intrinsic_symbols(ant_t *js) {
   js_define_species_getter(js, js->sym.promise_ctor);
   js_define_species_getter(js, js_get(js, js->global, "Array"));
   
+  mkprop(js, js->builtins.disposable_stack_proto, js->sym.toStringTag_sym, Ant_String_FromLiteral(js, "DisposableStack"), ANT_PROP_ATTR_CONFIGURABLE);
+  mkprop(js, js->builtins.async_disposable_stack_proto, js->sym.toStringTag_sym, Ant_String_FromLiteral(js, "AsyncDisposableStack"), ANT_PROP_ATTR_CONFIGURABLE);
   defalias_sym_of(js, js->builtins.disposable_stack_proto, js->sym.dispose_sym, "dispose");
   defalias_sym_of(js, js->builtins.async_disposable_stack_proto, js->sym.asyncDispose_sym, "disposeAsync");
   

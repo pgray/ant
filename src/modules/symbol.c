@@ -10,6 +10,9 @@
 #include "descriptors.h"
 #include "gc/modules.h"
 
+static ant_value_t symbol_create(ant_t *js, const char *desc, size_t desc_len);
+static ant_value_t symbol_for(ant_t *js, const char *key, size_t key_len);
+
 static ant_value_t builtin_Symbol(ant_params_t) {
   if (vtype(call_new_target) != kTypeUndefined)
     return js_mkerr_typed(js, JS_ERR_TYPE, "Symbol is not a constructor");
@@ -19,26 +22,26 @@ static ant_value_t builtin_Symbol(ant_params_t) {
   ant_value_t desc = js_template_to_string(js, args[0]);
   if (is_err(desc)) return desc;
   
-  return js_mksym(js, js_getstr(js, desc, NULL));
+  size_t desc_len = 0;
+  const char *text = js_getstr(js, desc, &desc_len);
+  return symbol_create(js, text, desc_len);
 }
 
 static ant_value_t builtin_Symbol_for(ant_params_t) {
   ant_value_t key_str = js_template_to_string(js, nargs > 0 ? args[0] : Ant_Value_Undefined);
   if (is_err(key_str)) return key_str;
   
-  char *key = js_getstr(js, key_str, NULL);
+  size_t key_len = 0;
+  const char *key = js_getstr(js, key_str, &key_len);
   if (!key) return js_mkerr(js, "Invalid key");
   
-  return js_mksym_for(js, key);
+  return symbol_for(js, key, key_len);
 }
 
 static ant_value_t builtin_Symbol_keyFor(ant_params_t) {
-  if (nargs < 1 || vtype(args[0]) != kTypeSymbol) return Ant_Value_Undefined;
+  if (nargs < 1 || vtype(args[0]) != kTypeSymbol) return js_mkerr_typed(js, JS_ERR_TYPE, "Symbol.keyFor argument is not a symbol");
   
-  const char *key = js_sym_key(args[0]);
-  if (!key) return Ant_Value_Undefined;
-  
-  return js_mkstr(js, key, strlen(key));
+  return js_sym_key(args[0]) ? js_symbol_description_value(js, args[0]) : Ant_Value_Undefined;
 }
 
 static ant_value_t builtin_Symbol_toString(ant_params_t) {
@@ -50,7 +53,7 @@ static ant_value_t builtin_Symbol_toString(ant_params_t) {
   }
 
   if (vtype(this_val) != kTypeSymbol)
-    return js_mkerr(js, "Symbol.prototype.toString requires a symbol");
+    return js_mkerr_typed(js, JS_ERR_TYPE, "Symbol.prototype.toString requires a symbol");
   
   return js_symbol_to_string(js, this_val);
 }
@@ -179,10 +182,8 @@ enum {
 
 static inline ant_symbol_heap_t *sym_ptr(ant_value_t v);
 
-ant_value_t js_mksym(ant_t *js, const char *desc) {
+static ant_value_t symbol_create(ant_t *js, const char *desc, size_t desc_len) {
   bool has_desc = desc != NULL;
-  
-  size_t desc_len = has_desc ? strlen(desc) : 0;
   size_t total = offsetof(ant_symbol_heap_t, desc) +
     (has_desc ? desc_len + 1 : 0);
   
@@ -205,6 +206,10 @@ ant_value_t js_mksym(ant_t *js, const char *desc) {
   }
 
   return mkref(kTypeSymbol, sym_ptr);
+}
+
+ant_value_t js_mksym(ant_t *js, const char *desc) {
+  return symbol_create(js, desc, desc ? strlen(desc) : 0);
 }
 
 ant_value_t js_mksym_well_known(ant_t *js, const char *desc) {
@@ -245,15 +250,15 @@ ant_value_t js_symbol_description_value(ant_t *js, ant_value_t symbol) {
   return result;
 }
 
-ant_value_t js_mksym_for(ant_t *js, const char *key) {
-  const char *interned = intern_string(js, key, strlen(key));
+static ant_value_t symbol_for(ant_t *js, const char *key, size_t key_len) {
+  const char *interned = intern_string(js, key, key_len);
 
   sym_registry_entry_t *reg = js->sym.registry;
   sym_registry_entry_t *found = NULL;
   HASH_FIND_PTR(reg, &interned, found);
   if (found) return found->sym;
 
-  ant_value_t sym = js_mksym(js, key);
+  ant_value_t sym = symbol_create(js, key, key_len);
   if (is_err(sym)) return sym;
 
   ant_symbol_heap_t *ptr = sym_ptr(sym);
@@ -270,6 +275,10 @@ ant_value_t js_mksym_for(ant_t *js, const char *key) {
   }
 
   return sym;
+}
+
+ant_value_t js_mksym_for(ant_t *js, const char *key) {
+  return symbol_for(js, key, strlen(key));
 }
 
 const char *js_sym_key(ant_value_t sym) {
@@ -303,7 +312,7 @@ ant_value_t js_symbol_to_string(ant_t *js, ant_value_t sym) {
   const char *desc = js_sym_desc(sym);
   if (!desc) return js_mkstr(js, "Symbol()", 8);
   
-  size_t desc_len = strlen(desc);
+  size_t desc_len = sym_ptr(sym)->desc_len;
   size_t total = 7 + desc_len + 1;
   
   char stack_buf[128];

@@ -872,6 +872,7 @@ export function targets() {
     'test_structured_clone_shapes.cjs',
     'test_super_bound_parent.cjs',
     'test_super_forward.cjs',
+    'test_symbol_nul_descriptions.cjs',
     'test_symbol_set_semantics.cjs',
     'test_super_construct_paths.cjs',
     'test_syntax.cjs',
