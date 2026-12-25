@@ -41,12 +41,21 @@ static I128Nanoseconds temporal_now_nanoseconds(void) {
   };
 }
 
+static size_t copy_zone_name(char *buffer, size_t capacity, const char *zone) {
+  // ECMA-402 gives all of these zones the primary identifier "UTC".
+  if (!strcmp(zone, "Etc/UTC") || !strcmp(zone, "Etc/GMT") || !strcmp(zone, "GMT")) zone = "UTC";
+  size_t len = strlen(zone);
+  if (len >= capacity) return 0;
+  memcpy(buffer, zone, len + 1);
+  return len;
+}
+
 size_t temporal_system_time_zone(char *buffer, size_t capacity) {
   const char *tz = getenv("TZ");
   if (tz && *tz) {
     if (*tz == ':') tz++;
-    size_t len = strlen(tz);
-    if (len < capacity) { memcpy(buffer, tz, len + 1); return len; }
+    size_t len = copy_zone_name(buffer, capacity, tz);
+    if (len) return len;
   }
 #ifdef _WIN32
   const char *windows_zone = temporal_windows_time_zone();
@@ -61,9 +70,8 @@ size_t temporal_system_time_zone(char *buffer, size_t capacity) {
     path[len] = '\0';
     const char *marker = strstr(path, "zoneinfo/");
     if (marker) {
-      marker += sizeof("zoneinfo/") - 1;
-      size_t zone_len = strlen(marker);
-      if (zone_len < capacity) { memcpy(buffer, marker, zone_len + 1); return zone_len; }
+      size_t zone_len = copy_zone_name(buffer, capacity, marker + sizeof("zoneinfo/") - 1);
+      if (zone_len) return zone_len;
     }
   }
 #endif

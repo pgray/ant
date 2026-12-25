@@ -884,6 +884,7 @@ export function targets() {
     'test_template_self_append.cjs',
     'test_super_property_assign.cjs',
     'test_temporal.js',
+    'test_temporal_calendar_fields.cjs',
     'test_timer_fired_timeout_gc.cjs',
     'test_super_property_ic.cjs',
     'test_timer_handle.cjs',

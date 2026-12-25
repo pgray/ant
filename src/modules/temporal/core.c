@@ -531,8 +531,8 @@ bool temporal_partial_date_impl(
       any = true;
     }
   }
-  bool iso_calendar = out->partial.calendar == AnyCalendarKind_Iso;
-  if (!iso_calendar) {
+  bool has_eras = temporal_calendar_has_eras(out->partial.calendar);
+  if (has_eras) {
     ant_value_t era = js_get(js, value, "era");
     if (is_err(era)) { *err = era; return false; }
     if (vtype(era) != kTypeUndefined) {
@@ -541,7 +541,7 @@ bool temporal_partial_date_impl(
     }
   }
   for (size_t i = 1; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
-    if (i == 1 && iso_calendar) continue;
+    if (i == 1 && !has_eras) continue;
     ant_value_t field = js_get(js, value, numbers[i].name);
     if (is_err(field)) { *err = field; return false; }
     if (vtype(field) != kTypeUndefined) {
@@ -645,6 +645,10 @@ bool temporal_options_object(
   }
   *out = value;
   return true;
+}
+
+bool temporal_calendar_has_eras(AnyCalendarKind calendar) {
+  return calendar != AnyCalendarKind_Iso && calendar != AnyCalendarKind_Chinese && calendar != AnyCalendarKind_Dangi;
 }
 
 bool temporal_string_equals(DiplomatStringView view, const char *literal) {

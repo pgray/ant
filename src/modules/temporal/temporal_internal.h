@@ -115,6 +115,7 @@ ant_value_t temporal_i128_to_bigint(ant_t *js, I128Nanoseconds value);
 ant_value_t temporal_time_zone_identifier(ant_t *js, TimeZone zone);
 
 bool temporal_string_equals(DiplomatStringView view, const char *literal);
+bool temporal_calendar_has_eras(AnyCalendarKind calendar);
 bool temporal_to_number(ant_t *js, ant_value_t value, double *out, ant_value_t *err);
 bool temporal_i128_from_value(ant_t *js, ant_value_t value, I128Nanoseconds *out, ant_value_t *err);
 bool temporal_time_zone_from_value(ant_t *js, ant_value_t value, TimeZone *out, ant_value_t *err);

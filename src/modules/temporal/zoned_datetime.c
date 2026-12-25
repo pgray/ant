@@ -45,7 +45,7 @@ bool temporal_partial_zdt(
       }                                                                                                                \
     } while (0)
   ZDT_INTEGER("day", 1, UINT8_MAX, out->partial.date.day, OptionU8, uint8_t);
-  if (out->partial.date.calendar != AnyCalendarKind_Iso) {
+  if (temporal_calendar_has_eras(out->partial.date.calendar)) {
     ant_value_t era = js_get(js, value, "era");
     if (is_err(era)) {
       *err = era;
