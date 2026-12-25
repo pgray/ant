@@ -109,6 +109,7 @@ static ant_value_t uri_encode(ant_t *js, ant_value_t value, bool keep_reserved) 
   }
 
   if (out_len == len) return value;
+  if (__builtin_expect(out_len > (size_t)ANT_STRING_MAX_LENGTH, 0)) return js_mkerr_string_length(js);
   static const char hex[] = "0123456789ABCDEF";
   
   char stack[512];
@@ -294,7 +295,9 @@ static ant_value_t js_escape(ant_params_t) {
     }
   }
 
-  ant_value_t result = js_mkstr_ascii(js, out, out_len);
+  ant_value_t result = __builtin_expect(out_len > (size_t)ANT_STRING_MAX_LENGTH, 0)
+    ? js_mkerr_string_length(js)
+    : js_mkstr_ascii(js, out, out_len);
   free(out);
   return result;
 }

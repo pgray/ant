@@ -1044,6 +1044,12 @@ static ant_value_t builtin_string_html(ant_native_params_t, ant_value_t call_thi
     ? (1 + attr_len + 2 + escaped_len + 1) 
     : 0) + 1 + (size_t)str_len + 2 + tag_len + 1;
   
+  if (__builtin_expect(total > (size_t)ANT_STRING_MAX_LENGTH, 0)) {
+    size_t units = total - str_len + str_utf16_len(js, str);
+    if (attr) units = units - value_len + str_utf16_len(js, attr_val);
+    if (units > (size_t)ANT_STRING_MAX_LENGTH) return js_mkerr_string_length(js);
+  }
+
   char *buf = (char *)calloc(1, total);
   if (!buf) return js_mkerr(js, "oom");
 
@@ -1159,6 +1165,24 @@ static ant_value_t builtin_string_codePointAt(ant_params_t) {
   return Ant_Value_FromNumber((double) cp);
 }
 
+static __attribute__((noinline, cold)) bool string_case_map_too_long(
+  ant_t *js, ant_value_t str, const utf8proc_uint8_t *src, utf8proc_ssize_t len, bool upper
+) {
+  size_t units = str_utf16_len(js, str);
+  for (utf8proc_ssize_t pos = 0; pos < len;) {
+    utf8proc_int32_t cp, mapped[3];
+    utf8proc_ssize_t n = utf8_next(src + pos, len - pos, &cp);
+    if (cp < 0) { pos++; continue; }
+    if (cp >= 0x80) {
+      int count = utf8_full_case_map(src, len, pos, n, cp, upper, mapped);
+      for (int k = 0; k < count; k++) units += mapped[k] > 0xFFFF ? 2 : 1;
+      units -= cp > 0xFFFF ? 2 : 1;
+    }
+    pos += n;
+  }
+  return units > (size_t)ANT_STRING_MAX_LENGTH;
+}
+
 static ant_value_t string_case_map(ant_t *js, ant_value_t str, bool upper) {
   ant_offset_t str_len, str_off = vstr(js, str, &str_len);
   const char *str_ptr = (char *)(uintptr_t)(str_off);
@@ -1204,6 +1228,9 @@ static ant_value_t string_case_map(ant_t *js, ant_value_t str, bool upper) {
     for (int k = 0; k < count; k++) out_len += (ant_offset_t)utf8proc_encode_char(mapped[k], tmp);
     pos += n;
   }
+
+  if (__builtin_expect(out_len > (ant_offset_t)ANT_STRING_MAX_LENGTH, 0) && string_case_map_too_long(js, str, src, src_len, upper))
+    return js_mkerr_string_length(js);
 
   GC_ROOT_SAVE(root_mark, js);
   GC_ROOT_PIN(js, str);
@@ -1749,6 +1776,11 @@ static ant_value_t builtin_string_normalize(ant_params_t) {
   size_t rlen = 0;
   char *result = unicode_normalize(str_ptr, (size_t)str_len, form, &rlen);
   if (!result) return js_mkstr(js, str_ptr, str_len);
+
+  if (__builtin_expect(rlen > (size_t)ANT_STRING_MAX_LENGTH, 0) && utf16_strlen(result, rlen) > (size_t)ANT_STRING_MAX_LENGTH) {
+    free(result);
+    return js_mkerr_string_length(js);
+  }
 
   ant_value_t ret = js_mkstr(js, result, (ant_offset_t)rlen);
   free(result);

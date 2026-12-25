@@ -113,4 +113,8 @@ throwsLength('repeat', () => block.repeat(129));
 throwsLength('padStart', () => 'x'.padStart(MAX + 1));
 throwsLength('padEnd', () => 'x'.padEnd(MAX + 1, 'ab'));
 
+// methods whose result grows beyond their input
+throwsLength('anchor', () => ''.anchor('"'.repeat(90_000_000)));
+throwsLength('encodeURI', () => encodeURI(' '.repeat(180_000_000)));
+
 console.log('ok');
