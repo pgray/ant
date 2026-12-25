@@ -347,6 +347,46 @@ static void open_browser(const char *url) {
 #endif
 }
 
+static int replace_private_file(const char *path, const byte_buf_t *content) {
+#ifdef _WIN32
+  FILE *fp = fopen(path, "wb");
+  if (!fp) return -1;
+  bool ok = fwrite(content->data, 1, content->len, fp) == content->len;
+  if (fclose(fp) != 0) ok = false;
+  return ok ? 0 : -1;
+#else
+  char *resolved = realpath(path, NULL);
+  if (!resolved && errno != ENOENT) return -1;
+  defer free(resolved);
+
+  const char *target = resolved ? resolved : path;
+  size_t tmp_len = strlen(target) + sizeof(".XXXXXX");
+  char *tmp = malloc(tmp_len);
+  if (!tmp) return -1;
+  defer free(tmp);
+  snprintf(tmp, tmp_len, "%s.XXXXXX", target);
+
+  int fd = mkstemp(tmp);
+  if (fd < 0) return -1;
+
+  struct stat st;
+  if (resolved && stat(resolved, &st) == 0 && (st.st_uid != geteuid() || st.st_gid != getegid()))
+    (void)!fchown(fd, st.st_uid, st.st_gid);
+
+  bool ok = fchmod(fd, S_IRUSR | S_IWUSR) == 0;
+  for (size_t off = 0; ok && off < content->len;) {
+    ssize_t written = write(fd, content->data + off, content->len - off);
+    if (written > 0) off += (size_t)written;
+    else if (written == 0 || errno != EINTR) ok = false;
+  }
+
+  if (close(fd) != 0) ok = false;
+  if (ok && rename(tmp, target) == 0) return 0;
+  unlink(tmp);
+  return -1;
+#endif
+}
+
 static int save_npmrc_token(const char *host, const char *token) {
   char *npmrc = home_path(".npmrc");
   if (!npmrc) {
@@ -362,7 +402,7 @@ static int save_npmrc_token(const char *host, const char *token) {
   defer free(content);
   
   size_t content_len = 0;
-  (void)read_file(npmrc, &content, &content_len);
+  if (read_file(npmrc, &content, &content_len) != 0 && errno != ENOENT) return -1;
 
   byte_buf_t out = {0};
   defer byte_buf_free(&out);
@@ -386,13 +426,7 @@ static int save_npmrc_token(const char *host, const char *token) {
     byte_buf_append(&out, "\n", 1) != 0
   ) return -1;
 
-  FILE *fp = fopen(npmrc, "wb");
-  if (!fp) return -1;
-  
-  bool ok = fwrite(out.data, 1, out.len, fp) == out.len;
-  if (fclose(fp) != 0) ok = false;
-  
-  return ok ? 0 : -1;
+  return replace_private_file(npmrc, &out);
 }
 
 static char *read_npmrc_token_for_host(const char *host) {

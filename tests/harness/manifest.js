@@ -560,6 +560,7 @@ export function targets() {
     'test_inspector_host_header.cjs',
     'test_for_in_proxy_traps.cjs',
     'test_lock_error_boundaries.cjs',
+    'test_login_token_mode.cjs',
     'test_legacy_accessors.js',
     'test_map_get_template_intrinsic.cjs',
     'test_json_raw_json.cjs',
