@@ -101,6 +101,7 @@ export function targets() {
     'test_array_builtin_fast_paths.cjs',
     'test_array_concat_long_array_like.cjs',
     'test_array_concat_nested_proxy.cjs',
+    'test_array_spec_order.cjs',
     'test_annex_b_block_functions.cjs',
     'test_typedarray_sort.cjs',
     'test_typedarray_sort_shared.mjs',

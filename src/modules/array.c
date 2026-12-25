@@ -976,38 +976,12 @@ static inline array_includes_query_t array_includes_prepare_query(ant_value_t se
 
 static inline bool array_includes_matches(ant_t *js, const array_includes_query_t *q, ant_value_t val) {
 switch (q->mode) {
-  case ARRAY_INCLUDES_MATCH_NUM: return vtype(val) == kTypeNumber && Ant_Value_AsNumberUnchecked(val) == q->search_num;
+  // Tagged values are NaN patterns, so they never compare equal.
+  case ARRAY_INCLUDES_MATCH_NUM: return Ant_Value_AsNumberUnchecked(val) == q->search_num;
   case ARRAY_INCLUDES_MATCH_NAN: return vtype(val) == kTypeNumber && isnan(Ant_Value_AsNumberUnchecked(val));
   case ARRAY_INCLUDES_MATCH_ID:  return vtype(val) == q->search_type && vdata(val) == vdata(q->search);
   default: return strict_eq_values(js, val, q->search);
 }}
-
-static inline ant_offset_t array_includes_length_from_number(double len_num) {
-  if (isnan(len_num) || len_num <= 0) return 0;
-  if (len_num >= (double)UINT32_MAX) return UINT32_MAX;
-  return (ant_offset_t)len_num;
-}
-
-static inline ant_offset_t array_includes_start_index(ant_native_params_t, ant_offset_t len) {
-  int64_t start = 0;
-  
-  if (nargs >= 2 && vtype(args[1]) != kTypeUndefined) {
-  double from_index_num = js_to_number(js, args[1]);
-  if (!isnan(from_index_num)) start = (int64_t)from_index_num;
-  if (start < 0) {
-    start += (int64_t)len;
-    if (start < 0) start = 0;
-  }}
-
-  if ((uint64_t)start >= (uint64_t)len) return len;
-  return (ant_offset_t)start;
-}
-
-static ant_value_t array_includes_length_value(ant_t *js, ant_value_t arr) {
-  if (real_array_obj_ptr(arr) && !is_proxy(arr)) return Ant_Value_FromNumber((double)get_array_length(js, arr));
-  if (is_proxy(arr)) return proxy_get(js, arr, "length", 6);
-  return js_getprop_fallback_len(js, arr, "length", 6);
-}
 
 static ant_value_t array_includes_get_index_value(
   ant_t *js, ant_value_t arr, ant_offset_t idx, char *idxstr, size_t idxlen
@@ -1085,8 +1059,9 @@ static ant_value_t array_includes_dense_fast(
   if (dense_len != len) return Ant_Value_Undefined;
 
   if (!array_may_have_holes(arr)) {
+    const array_includes_query_t local = *query;
     for (ant_offset_t i = start; i < len; i++) 
-      if (array_includes_matches(js, query, dense[i])) return mkval(kTypeBool, 1);
+      if (array_includes_matches(js, &local, dense[i])) return mkval(kTypeBool, 1);
     return mkval(kTypeBool, 0);
   }
 
@@ -1139,14 +1114,12 @@ static ant_value_t array_includes_array_slow(
 static ant_value_t array_includes_generic(
   ant_t *js, ant_value_t arr, const array_includes_query_t *query, ant_args_t
 ) {
-  ant_value_t len_val = array_includes_length_value(js, arr);
-  if (is_err(len_val)) return len_val;
-
-  ant_offset_t len = array_includes_length_from_number(js_to_number(js, len_val));
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   if (len == 0) return mkval(kTypeBool, 0);
   
-  ant_offset_t start = array_includes_start_index(js, args, nargs, len);
-  if (start >= len) return mkval(kTypeBool, 0);
+  ant_offset_t start = 0;
+  ant_value_t arg_err = array_relative_arg(js, args, nargs, 1, len, 0, &start);
+  if (is_err(arg_err)) return arg_err;
 
   for (ant_offset_t i = start; i < len; i++) {
     char idxstr[24];
@@ -1172,7 +1145,9 @@ ant_value_t js_array_includes_call(ant_t *js, ant_value_t arr, ant_args_t) {
     ant_offset_t len = get_array_length(js, arr);
     if (len == 0) return mkval(kTypeBool, 0);
     
-    ant_offset_t start = array_includes_start_index(js, args, nargs, len);
+    ant_offset_t start = 0;
+    ant_value_t arg_err = array_relative_arg(js, args, nargs, 1, len, 0, &start);
+    if (is_err(arg_err)) return arg_err;
     if (start >= len) return mkval(kTypeBool, 0);
     
     ant_value_t fast = array_includes_dense_fast(js, arr, &query, len, start);
@@ -1196,11 +1171,10 @@ static ant_value_t builtin_array_every(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "every");
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, "every");
   if (is_err(callback)) return callback;
   ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, this_arg);
   ant_object_t *elems = array_method_elements(arr);
   
@@ -1222,11 +1196,10 @@ static ant_value_t builtin_array_forEach(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "forEach");
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, "forEach");
   if (is_err(callback)) return callback;
   ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, this_arg);
   ant_object_t *elems = array_method_elements(arr);
   
@@ -1307,11 +1280,10 @@ static ant_value_t builtin_array_map(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "map");
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, "map");
   if (is_err(callback)) return callback;
   ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, this_arg);
   ant_object_t *elems = array_method_elements(arr);
   
@@ -1340,11 +1312,10 @@ static ant_value_t builtin_array_filter(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "filter");
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, "filter");
   if (is_err(callback)) return callback;
   ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, this_arg);
   ant_object_t *elems = array_method_elements(arr);
   
@@ -1375,11 +1346,10 @@ static ant_value_t builtin_array_reduce(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "reduce");
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, "reduce");
   if (is_err(callback)) return callback;
   bool has_initial = (nargs >= 2);
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, Ant_Value_Undefined);
   ant_object_t *elems = array_method_elements(arr);
   
@@ -1704,7 +1674,7 @@ static __attribute__((noinline, cold)) ant_value_t array_concat_after_long(
     ant_value_t arg = args[a];
     bool spreadable = false;
     
-    if (vtype(arg) == kTypeArray || vtype(arg) == kTypeObject) {
+    if (is_object_type(arg) || vtype(arg) == kTypeBuiltin) {
       bool by_default = real_array_obj_ptr(arg) != NULL || (is_proxy(arg) && proxy_wraps_array(js, arg));
       ant_value_t marker = js_get_sym(js, arg, js->sym.isConcatSpreadable_sym);
       if (is_err(marker)) return marker;
@@ -1747,7 +1717,7 @@ static ant_value_t builtin_array_concat(ant_params_t) {
     
     ant_object_t *plain_array = real_array_obj_ptr(arg);
     if (plain_array && ant_object_proto(plain_array) == js->sym.array_proto && ant_protector_intact(js, ANT_PROTECTOR_CONCAT_SPREADABLE)) spreadable = true;
-    else if (vtype(arg) == kTypeArray || vtype(arg) == kTypeObject) {
+    else if (is_object_type(arg) || vtype(arg) == kTypeBuiltin) {
       bool array_default_spreadable = real_array_obj_ptr(arg) != NULL;
       if (!array_default_spreadable && is_proxy(arg)) array_default_spreadable = proxy_wraps_array(js, arg);
       
@@ -1774,6 +1744,7 @@ static ant_value_t builtin_array_concat(ant_params_t) {
       if (rdoff && !intrinsic && !Ant_Array_Unshare(js, dense_obj(rdoff))) return js_mkerr(js, "oom");
       if (rdoff && src && dense_capacity(rdoff) < result_idx + arg_len)
         rdoff = dense_grow(js, result, result_idx + arg_len);
+      if (!rdoff) src = NULL;
       
       for (ant_offset_t i = 0; i < arg_len; i++, result_idx++) {
         ant_value_t elem;
@@ -1873,11 +1844,10 @@ static ant_value_t array_find_impl(ant_native_params_t, ant_value_t call_this, b
   ant_value_t arr = array_method_receiver(js, call_this, name);
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, name);
   if (is_err(callback)) return callback;
   ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, this_arg);
   if (len == 0) return return_index ? Ant_Value_FromNumber(-1) : Ant_Value_Undefined;
   
@@ -1907,11 +1877,10 @@ static ant_value_t array_find_last_impl(ant_native_params_t, ant_value_t call_th
   ant_value_t arr = array_method_receiver(js, call_this, name);
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, name);
   if (is_err(callback)) return callback;
   ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, this_arg);
   if (len == 0) return return_index ? Ant_Value_FromNumber(-1) : Ant_Value_Undefined;
   
@@ -1941,9 +1910,6 @@ static ant_value_t builtin_array_flatMap(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "flatMap");
   if (is_err(arr)) return arr;
   
-  ant_value_t callback = require_callback(js, args, nargs, "flatMap");
-  if (is_err(callback)) return callback;
-  ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
   bool input_is_array = real_array_obj_ptr(arr) != NULL;
   ant_offset_t len = input_is_array ? get_array_length(js, arr) : 0;
   if (!input_is_array) {
@@ -1951,6 +1917,9 @@ static ant_value_t builtin_array_flatMap(ant_params_t) {
     if (is_err(len_result)) return len_result;
   }
   
+  ant_value_t callback = require_callback(js, args, nargs, "flatMap");
+  if (is_err(callback)) return callback;
+  ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
   bool intrinsic = false;
   ant_value_t result = array_species_create(js, arr, 0, &intrinsic);
   if (is_err(result)) return result;
@@ -2010,8 +1979,7 @@ static ant_value_t builtin_array_indexOf(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "indexOf");
   if (is_err(arr)) return arr;
 
-  if (nargs == 0) return Ant_Value_FromNumber(-1);  
-  ant_value_t search = args[0];
+  ant_value_t search = nargs > 0 ? args[0] : Ant_Value_Undefined;
   PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   
   ant_offset_t start = 0;
@@ -2045,9 +2013,7 @@ static ant_value_t builtin_array_indexOf(ant_params_t) {
 static ant_value_t builtin_array_lastIndexOf(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "lastIndexOf");
   if (is_err(arr)) return arr;
-  if (nargs == 0) return Ant_Value_FromNumber(-1);
-  
-  ant_value_t search = args[0];
+  ant_value_t search = nargs > 0 ? args[0] : Ant_Value_Undefined;
   PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   
   if (len == 0) return Ant_Value_FromNumber(-1);
@@ -2092,12 +2058,9 @@ static ant_value_t builtin_array_lastIndexOf(ant_params_t) {
 static ant_value_t builtin_array_reduceRight(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "reduceRight");
   if (is_err(arr)) return arr;
-  if (nargs == 0 || vtype(args[0]) != kTypeFunction) {
-    return js_mkerr(js, "reduceRight requires a function argument");
-  }
-  
-  ant_value_t callback = args[0];
   PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
+  ant_value_t callback = require_callback(js, args, nargs, "reduceRight");
+  if (is_err(callback)) return callback;
   sv_callback_t cb = sv_callback_prepare(js, callback, Ant_Value_Undefined);
   
   ant_object_t *elems = array_method_elements(arr);
@@ -2207,7 +2170,11 @@ static ant_value_t builtin_array_unshift(ant_params_t) {
   if (doff) {
     ant_offset_t d_len = dense_iterable_length(js, arr);
     ant_object_t *dense = dense_obj(doff);
-    if (dense->flags.may_have_holes && !array_proto_chain_plain(js, dense)) goto unshift_slow;
+    if (!array_proto_chain_plain(js, dense)) {
+      if (dense->flags.may_have_holes) goto unshift_slow;
+      for (int i = 0; i < nargs; i++)
+        if (array_store_reaches_proto_slow(js, arr, len + (ant_offset_t)i)) goto unshift_slow;
+    }
     if (len != d_len) {
       bool trailing_holes = len > d_len && len <= (ant_offset_t)UINT32_MAX - (ant_offset_t)nargs && !dense->flags.sealed &&
         array_proto_chain_plain(js, dense) && !array_includes_object_may_have_indexed_props(js, arr, false);
@@ -2238,11 +2205,10 @@ static ant_value_t builtin_array_some(ant_params_t) {
   ant_value_t arr = array_method_receiver(js, call_this, "some");
   if (is_err(arr)) return arr;
   
+  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   ant_value_t callback = require_callback(js, args, nargs, "some");
   if (is_err(callback)) return callback;
   ant_value_t this_arg = (nargs >= 2) ? args[1] : Ant_Value_Undefined;
-  
-  PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   sv_callback_t cb = sv_callback_prepare(js, callback, this_arg);
   ant_object_t *elems = array_method_elements(arr);
   if (len == 0) return mkval(kTypeBool, 0);
@@ -2280,11 +2246,20 @@ static inline int sort_string_cmp(ant_t *js, ant_value_t a, ant_value_t b) {
   return str_compare_utf16(sa, (size_t)len_a, sb, (size_t)len_b);
 }
 
-static inline bool array_sort_writes_dense(ant_value_t arr, ant_offset_t len) {
+static inline bool array_sort_writes_dense(ant_t *js, ant_value_t arr, ant_offset_t len) {
   ant_object_t *ptr = real_array_obj_ptr(arr);
   return
     !is_proxy(arr) && array_dense_storage(ptr) &&
-    ptr->u.array.len == len && ptr->u.array.cap >= len && ptr->flags.extensible && !ptr->flags.sealed;
+    ptr->u.array.len == len && ptr->u.array.cap >= len && ptr->flags.extensible && !ptr->flags.sealed &&
+    (!ptr->flags.may_have_holes || array_proto_chain_plain(js, ptr));
+}
+
+static inline bool array_compare_fn_valid(ant_value_t compare_fn) {
+  return vtype(compare_fn) == kTypeUndefined || is_callable(compare_fn);
+}
+
+static ant_value_t array_compare_fn_error(ant_t *js) {
+  return js_mkerr_typed(js, JS_ERR_TYPE, "compareFn must be a function or undefined");
 }
 
 __attribute__((noinline)) 
@@ -2321,9 +2296,8 @@ static ant_value_t builtin_array_sort(ant_params_t) {
   if (array_string_wrapper_length(js, arr, &string_len) && string_len > 1) return array_string_wrapper_write_error(js, "0");
   
   if (nargs >= 1) {
-    uint8_t t = vtype(args[0]);
-    if (t == kTypeFunction || t == kTypeBuiltin) compareFn = args[0];
-    else if (t != kTypeUndefined) return js_mkerr_typed(js, JS_ERR_TYPE, "compareFn must be a function or undefined");
+    if (!array_compare_fn_valid(args[0])) return array_compare_fn_error(js);
+    compareFn = args[0];
   }
 
   gc_temp_root_scope_begin(js, &temp_scope);
@@ -2472,7 +2446,7 @@ static ant_value_t builtin_array_sort(ant_params_t) {
   
 writeback:;
   ant_offset_t filled = count + undef_count;
-  if (array_sort_writes_dense(arr, len)) {
+  if (array_sort_writes_dense(js, arr, len)) {
     ant_offset_t doff = get_dense_buf(arr);
     for (ant_offset_t i = 0; i < len; i++)
       dense_set_owned(js, doff, i, i < count ? vals[i] : i < filled ? Ant_Value_Undefined : T_EMPTY);
@@ -2547,6 +2521,11 @@ static ant_value_t builtin_array_splice(ant_params_t) {
     const uint16_t mutable_mask =
       ANT_OBJECT_FLAG_EXTENSIBLE | ANT_OBJECT_FLAG_FROZEN | ANT_OBJECT_FLAG_SEALED | ANT_OBJECT_FLAG_EXOTIC;
     if (d_len != len || ((dense_obj(doff)->flags.raw & mutable_mask) != ANT_OBJECT_FLAG_EXTENSIBLE && !Ant_Array_TryUnshare(js, dense_obj(doff)))) goto splice_slow;
+    if (!array_proto_chain_plain(js, dense_obj(doff))) {
+      if (dense_obj(doff)->flags.may_have_holes) goto splice_slow;
+      for (int i = deleteCount; i < insertCount; i++)
+        if (array_store_reaches_proto_slow(js, arr, len + (ant_offset_t)(i - deleteCount))) goto splice_slow;
+    }
     bool skipped = false;
     for (int i = 0; i < deleteCount; i++) {
       if (!arr_has(js, arr, (ant_offset_t)(start + i))) { skipped = true; continue; }
@@ -2647,6 +2626,7 @@ static ant_value_t builtin_array_copyWithin(ant_params_t) {
 }
 
 static ant_value_t builtin_array_toSorted(ant_params_t) {
+  if (nargs > 0 && !array_compare_fn_valid(args[0])) return array_compare_fn_error(js);
   ant_value_t arr = array_method_receiver(js, call_this, "toSorted");
   if (is_err(arr)) return arr;
   
@@ -2678,7 +2658,7 @@ static ant_value_t builtin_array_toReversed(ant_params_t) {
   
   PROXY_AWARE_LENGTH_OR_RETURN(arr, len);
   if (len > UINT32_MAX) return js_mkerr_typed(js, JS_ERR_RANGE, "Invalid array length");
-  if (vtype(arr) != kTypeArray && !real_array_obj_ptr(arr)) return array_to_reversed_generic(js, arr, len);
+  if (!array_dense_source(js, arr)) return array_to_reversed_generic(js, arr, len);
   ant_value_t result = array_copy_spliced(js, arr, len, len, 0, NULL, 0);
   if (is_err(result)) return result;
   
@@ -2763,9 +2743,11 @@ static ant_value_t builtin_array_entries(ant_params_t) {
 }
 
 static ant_value_t builtin_array_toString(ant_params_t) {
+  ant_value_t receiver = array_method_receiver(js, call_this, "toString");
+  if (is_err(receiver)) return receiver;
   ant_value_t join_result;
   
-  if (js_try_invoke(js, call_this, "join", NULL, 0, &join_result)) {
+  if (js_try_invoke(js, receiver, "join", NULL, 0, &join_result)) {
     if (is_err(join_result)) return join_result;
     return join_result;
   }
@@ -3408,7 +3390,7 @@ static ant_value_t from_async_on_value(ant_params_t) {
 
 static ant_value_t from_async_finish(ant_t *js, ant_value_t state) {
   ant_value_t target = from_async_field(js, state, FROM_ASYNC_RESULT);
-  ant_value_t set = js_setprop(js, target, js->length_str, from_async_field(js, state, FROM_ASYNC_INDEX));
+  ant_value_t set = array_set_length_throw(js, target, (ant_offset_t)from_async_index(js, state));
   
   if (is_err(set)) return from_async_fail(js, state, set);
   js_resolve_promise(js, from_async_field(js, state, FROM_ASYNC_PROMISE), target);

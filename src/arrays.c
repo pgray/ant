@@ -811,7 +811,7 @@ static ant_value_t array_constructor_from_receiver(ant_t *js, ant_value_t receiv
   ) return js->sym.array_ctor;
   
   ant_value_t species_source = receiver;
-  if (is_proxy(species_source)) species_source = proxy_read_target(js, species_source);
+  while (is_proxy(species_source)) species_source = proxy_read_target(js, species_source);
   
   bool receiver_is_array = real_array_obj_ptr(species_source) != NULL;
   if (!receiver_is_array) {

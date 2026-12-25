@@ -560,15 +560,13 @@ static ant_value_t define_array_length(
   define_desc_fields_t *fields, ant_object_t *arr_ptr
 ) {
   ant_value_t as_obj = t->as_obj;
-  if (d->has_get || d->has_set) return js_mkerr(js, "Invalid property descriptor. Cannot use accessors for array length");
-  if ((d->has_enumerable && d->enumerable) || (d->has_configurable && d->configurable))
-    return js_mkerr(js, "Cannot redefine array length attributes");
-
   ant_offset_t new_len = (ant_offset_t)arr_ptr->u.array.len;
   if (d->has_value) {
     ant_value_t value = d->value;
     if (vtype(value) != kTypeNumber) {
+      // ArraySetLength runs ToUint32 and then ToNumber on the same value
       double number = js_to_number(js, value);
+      if (!Ant_Exception_Pending(js) && is_object_type(value)) number = js_to_number(js, value);
       if (Ant_Exception_Pending(js)) return define_abrupt(fields, Ant_Exception_Current(js));
       value = Ant_Value_FromNumber(number);
     }
@@ -577,6 +575,9 @@ static ant_value_t define_array_length(
     new_len = (ant_offset_t)Ant_Value_AsNumberUnchecked(value);
   }
   
+  if (d->has_get || d->has_set) return js_mkerr(js, "Invalid property descriptor. Cannot use accessors for array length");
+  if ((d->has_enumerable && d->enumerable) || (d->has_configurable && d->configurable))
+    return js_mkerr(js, "Cannot redefine array length attributes");
   bool make_readonly = d->has_writable && !d->writable;
   if (array_length_readonly(js, as_obj)) {
     if ((d->has_writable && d->writable) || new_len != get_array_length(js, as_obj))

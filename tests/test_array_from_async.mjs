@@ -45,4 +45,7 @@ assert.strictEqual(Array.fromAsync.name, 'fromAsync');
 assert.strictEqual(Object.getOwnPropertyDescriptor(Array, 'fromAsync').enumerable, false);
 assert.ok(Array.fromAsync([]) instanceof Promise);
 
+function FixedLength() { Object.defineProperty(this, 'length', { value: 9 }); }
+await assert.rejects(Array.fromAsync.call(FixedLength, [1]), TypeError);
+
 console.log('Array.fromAsync OK');
