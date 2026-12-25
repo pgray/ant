@@ -83,6 +83,7 @@ typedef enum {
   FS_OP_RENAME,
   FS_OP_SYMLINK,
   FS_OP_LINK,
+  FS_OP_COPY_FILE,
   FS_OP_FSYNC,
   FS_OP_OPENDIR,
   FS_OP_DIR_READ,
@@ -299,6 +300,12 @@ static ant_value_t fs_call_callback(ant_t *js, ant_value_t fn, ant_args_t) {
   process_report_uncaught_exception_if_pending(js);
   return result;
 }
+
+#ifdef _WIN32
+static constexpr bool FS_BACKSLASH_SEP = true;
+#else
+static constexpr bool FS_BACKSLASH_SEP = false;
+#endif
 
 #define FS_WRITE_FLAGS (O_WRONLY | O_CREAT | O_TRUNC)
 #define FS_APPEND_FLAGS (O_WRONLY | O_CREAT | O_APPEND)
@@ -3187,24 +3194,75 @@ static ant_value_t builtin_fs_writeFileSync(ant_params_t) {
   return fs_write_file_sync_impl(js, args, nargs, "writeFileSync", FS_WRITE_FLAGS);
 }
 
+static bool fs_same_file(const char *a, const char *b, bool follow) {
+  uv_fs_t req_a, req_b;
+  int (*stat_fn)(uv_loop_t *, uv_fs_t *, const char *, uv_fs_cb) = follow ? uv_fs_stat : uv_fs_lstat;
+
+  bool ok = stat_fn(NULL, &req_a, a, NULL) == 0;
+  bool same = ok && stat_fn(NULL, &req_b, b, NULL) == 0;
+  if (same) {
+    same =
+      req_a.statbuf.st_ino != 0 &&
+      req_a.statbuf.st_ino == req_b.statbuf.st_ino &&
+      req_a.statbuf.st_dev == req_b.statbuf.st_dev;
+    uv_fs_req_cleanup(&req_b);
+  }
+
+  if (ok) uv_fs_req_cleanup(&req_a);
+  return same;
+}
+
+static ant_value_t fs_copy_mode_arg(ant_t *js, ant_value_t value, int *out) {
+  *out = 0;
+  if (is_undefined(value) || is_null(value)) return Ant_Value_Undefined;
+  if (vtype(value) != kTypeNumber) return Ant_Error_CreateInvalidArgType(js, "mode", "of type number", value);
+
+  double mode = Ant_Value_AsNumberUnchecked(value);
+  if (!(mode >= 0 && mode <= 7)) return Ant_Error_CreateOutOfRange(js, "mode", ">= 0 && <= 7", value);
+
+  *out = (int)mode;
+  return Ant_Value_Undefined;
+}
+
+// libuv copies the source timestamps on POSIX systems, unlike Node and cp(1).
+static void fs_copy_refresh_times(const char *src, const char *dest) {
+#ifndef _WIN32
+  if (fs_same_file(src, dest, true)) return;
+  uv_fs_t req;
+  uv_fs_utime(NULL, &req, dest, (double)UV_FS_UTIME_NOW, (double)UV_FS_UTIME_NOW, NULL);
+  uv_fs_req_cleanup(&req);
+#endif
+}
+
+static int fs_copy_file_sync(const char *src, const char *dest, int mode) {
+  uv_fs_t req;
+  int rc = uv_fs_copyfile(NULL, &req, src, dest, mode, NULL);
+  uv_fs_req_cleanup(&req);
+  if (rc == 0) fs_copy_refresh_times(src, dest);
+  return rc;
+}
+
 typedef struct {
+  bool sync;
   bool recursive;
   bool force;
   bool error_on_exist;
   bool dereference;
   bool verbatim_symlinks;
+  int mode;
   ant_value_t filter;
 } fs_cp_options_t;
 
-static void fs_parse_cp_options(ant_t *js, ant_value_t value, fs_cp_options_t *opts) {
+static ant_value_t fs_parse_cp_options(ant_t *js, ant_value_t value, fs_cp_options_t *opts) {
   opts->recursive = false;
   opts->force = true;
   opts->error_on_exist = false;
   opts->dereference = false;
   opts->verbatim_symlinks = false;
+  opts->mode = 0;
   opts->filter = Ant_Value_Undefined;
 
-  if (vtype(value) != kTypeObject) return;
+  if (vtype(value) != kTypeObject) return Ant_Value_Undefined;
 
   ant_value_t recursive = js_get(js, value, "recursive");
   ant_value_t force = js_get(js, value, "force");
@@ -3221,6 +3279,8 @@ static void fs_parse_cp_options(ant_t *js, ant_value_t value, fs_cp_options_t *o
     opts->verbatim_symlinks = js_truthy(js, verbatim_symlinks);
   }
   if (is_callable(filter)) opts->filter = filter;
+
+  return fs_copy_mode_arg(js, js_get(js, value, "mode"), &opts->mode);
 }
 
 static char *fs_join_path(const char *base, const char *name) {
@@ -3239,139 +3299,146 @@ static char *fs_join_path(const char *base, const char *name) {
   return joined;
 }
 
-static ant_value_t fs_copy_file_sync_impl(
+static bool fs_path_to_parent(char *path) {
+  size_t end = strlen(path);
+
+  while (end > 0) {
+    char c = path[--end];
+    if (c != '/' && !(FS_BACKSLASH_SEP && c == '\\')) continue;
+    if (end == 0 || (FS_BACKSLASH_SEP && path[end - 1] == ':')) end++;
+    if (!path[end]) return false;
+    path[end] = '\0';
+    return true;
+  }
+
+  return false;
+}
+
+static char *fs_existing_ancestor(const char *path) {
+  char *probe = strdup(path);
+  char *resolved = NULL;
+
+  while (probe && !resolved) {
+    uv_fs_t req;
+    int rc = uv_fs_realpath(NULL, &req, *probe ? probe : ".", NULL);
+    if (rc == 0 && req.ptr) resolved = strdup(req.ptr);
+    uv_fs_req_cleanup(&req);
+
+    if (rc == 0 || !*probe) break;
+    if (!fs_path_to_parent(probe)) *probe = '\0';
+  }
+
+  free(probe);
+  return resolved;
+}
+
+static bool fs_is_inside_dir(const char *dir, const char *path) {
+  char *ancestor = fs_existing_ancestor(path);
+  bool inside = false;
+
+  while (ancestor && !(inside = fs_same_file(dir, ancestor, true)))
+    if (!fs_path_to_parent(ancestor)) break;
+
+  free(ancestor);
+  return inside;
+}
+
+static ant_value_t fs_cp_invalid(ant_t *js, const fs_cp_options_t *opts, const char *dest, const char *detail) {
+  ant_value_t props = Ant_Object_CreateBare(js);
+  js_set(js, props, "code", js_mkstr(js, "ERR_FS_CP_EINVAL", 16));
+  if (opts->sync) return js_mkerr_props(js, JS_ERR_GENERIC, props, "%s %s", detail, dest);
+
+  js_set(js, props, "errno", Ant_Value_FromNumber(EINVAL));
+  js_set(js, props, "syscall", js_mkstr(js, "cp", 2));
+  js_set(js, props, "path", js_mkstr(js, dest, strlen(dest)));
+  return js_mkerr_props(
+    js, JS_ERR_GENERIC, props,
+    "Invalid src or dest: cp returned EINVAL (%s) %s", detail, dest
+  );
+}
+
+static ant_value_t fs_cp_file(
   ant_t *js,
   const char *src_cstr,
   const char *dest_cstr,
   const fs_cp_options_t *opts,
   const char *op_name
 ) {
-  struct stat src_st;
-  if (stat(src_cstr, &src_st) != 0) {
-    return fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
-  }
+  int mode = opts->force ? opts->mode & ~UV_FS_COPYFILE_EXCL : opts->mode | UV_FS_COPYFILE_EXCL;
+  int rc = fs_copy_file_sync(src_cstr, dest_cstr, mode);
 
-  struct stat dest_st;
-  if (!opts->force && stat(dest_cstr, &dest_st) == 0) {
-    if (opts->error_on_exist) return fs_mk_errno_error(js, EEXIST, op_name, src_cstr, dest_cstr);
-    return Ant_Value_Undefined;
-  }
+  if (rc == 0 || (rc == UV_EEXIST && !opts->force && !opts->error_on_exist)) return Ant_Value_Undefined;
+  return fs_mk_uv_error(js, rc, op_name, src_cstr, dest_cstr);
+}
 
-  FILE *in = fopen(src_cstr, "rb");
-  if (!in) return fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
+static ant_value_t fs_copy_file_args(
+  ant_native_params_t, const char *fn_name, char **src, char **dest, int *mode
+) {
+  if (nargs < 2) return js_mkerr(js, "%s() requires src and dest arguments", fn_name);
 
-  FILE *out = fopen(dest_cstr, "wb");
-  if (!out) {
-    ant_value_t err = fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
-    fclose(in);
-    return err;
-  }
+  ant_value_t err = fs_copy_mode_arg(js, nargs > 2 ? args[2] : Ant_Value_Undefined, mode);
+  if (is_err(err)) return err;
 
-  char buf[8192];
-  size_t n = 0;
-  while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-  if (fwrite(buf, 1, n, out) != n) {
-    ant_value_t err = fs_mk_errno_error(js, errno ? errno : EIO, op_name, src_cstr, dest_cstr);
-    fclose(in);
-    fclose(out);
-    return err;
-  }}
+  err = fs_path_arg_cstr(js, &args[0], fn_name, src);
+  if (is_err(err)) return err;
 
-  fclose(in);
-  fclose(out);
+  err = fs_path_arg_cstr(js, &args[1], fn_name, dest);
+  if (is_err(err)) free(*src);
+  return err;
+}
 
-#ifndef _WIN32
-  if (chmod(dest_cstr, (mode_t)(src_st.st_mode & 0777)) != 0) {
-    return fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
-  }
-#endif
-  
-  return Ant_Value_Undefined;
+static void on_copy_file_complete(uv_fs_t *uv_req) {
+  fs_request_t *req = (fs_request_t *)uv_req->data;
+  if (uv_req->result == 0) fs_copy_refresh_times(req->path, req->path2);
+  on_rename_complete(uv_req);
 }
 
 static ant_value_t builtin_fs_copyFile(ant_params_t) {
-  if (nargs < 2) return js_mkerr(js, "copyFile() requires src and dest arguments");
-  args[0] = Ant_FS_CoercePath(js, args[0]);
-  if (is_err(args[0])) return args[0];
-  if (vtype(args[0]) != kTypeString) return js_mkerr(js, "copyFile() src must be a string");
-  args[1] = Ant_FS_CoercePath(js, args[1]);
-  if (is_err(args[1])) return args[1];
-  if (vtype(args[1]) != kTypeString) return js_mkerr(js, "copyFile() dest must be a string");
+  char *src = NULL, *dest = NULL;
+  int mode = 0;
 
-  size_t src_len = 0, dest_len = 0;
-  const char *src = js_getstr(js, args[0], &src_len);
-  const char *dest = js_getstr(js, args[1], &dest_len);
-  if (!src || !dest) return js_mkerr(js, "Failed to get arguments");
+  ant_value_t err = fs_copy_file_args(js, args, nargs, "copyFile", &src, &dest, &mode);
+  if (is_err(err)) return err;
 
-  char *src_cstr = strndup(src, src_len);
-  char *dest_cstr = strndup(dest, dest_len);
-  if (!src_cstr || !dest_cstr) {
-    free(src_cstr);
-    free(dest_cstr);
+  fs_request_t *req = calloc(1, sizeof(fs_request_t));
+  if (!req) {
+    free(src);
+    free(dest);
     return Ant_Error_CreateOutOfMemory(js);
   }
 
-  fs_cp_options_t opts = {
-    .recursive = false,
-    .force = true,
-    .error_on_exist = false,
-    .dereference = false,
-    .verbatim_symlinks = false,
-    .filter = 0,
-  };
+  req->uv_req.loop = js->loop;
+  req->op_type = FS_OP_COPY_FILE;
+  req->promise = js_mkpromise(js);
+  req->path = src;
+  req->path2 = dest;
+  req->uv_req.data = req;
 
-  ant_value_t promise = js_mkpromise(js);
-  ant_value_t result = fs_copy_file_sync_impl(js, src_cstr, dest_cstr, &opts, "copyFile");
-  free(src_cstr);
-  free(dest_cstr);
+  ant_value_t promise = req->promise;
+  Ant_List_Insert(&js->fs_requests, req);
+  int result = uv_fs_copyfile(js->loop, &req->uv_req, req->path, req->path2, mode, on_copy_file_complete);
 
-  if (is_err(result)) js_reject_promise(js, promise, result);
-  else js_resolve_promise(js, promise, Ant_Value_Undefined);
+  if (result < 0) {
+    fs_request_fail(req, result);
+    req->completed = 1;
+    complete_request(req);
+  }
 
   return promise;
 }
 
 static ant_value_t builtin_fs_copyFileSync(ant_params_t) {
-  if (nargs < 2) return js_mkerr(js, "copyFileSync() requires src and dest arguments");
+  char *src = NULL, *dest = NULL;
+  int mode = 0;
 
-  args[0] = Ant_FS_CoercePath(js, args[0]);
-  if (is_err(args[0])) return args[0];
-  if (vtype(args[0]) != kTypeString) return js_mkerr(js, "copyFileSync() src must be a string");
-  
-  args[1] = Ant_FS_CoercePath(js, args[1]);
-  if (is_err(args[1])) return args[1];
-  if (vtype(args[1]) != kTypeString) return js_mkerr(js, "copyFileSync() dest must be a string");
+  ant_value_t result = fs_copy_file_args(js, args, nargs, "copyFileSync", &src, &dest, &mode);
+  if (is_err(result)) return result;
 
-  size_t src_len = 0, dest_len = 0;
-  const char *src = js_getstr(js, args[0], &src_len);
-  const char *dest = js_getstr(js, args[1], &dest_len);
-  if (!src || !dest) return js_mkerr(js, "Failed to get arguments");
+  int rc = fs_copy_file_sync(src, dest, mode);
+  if (rc < 0) result = fs_mk_uv_error(js, rc, "copyfile", src, dest);
 
-  char *src_cstr = strndup(src, src_len);
-  char *dest_cstr = strndup(dest, dest_len);
-  
-  if (!src_cstr || !dest_cstr) {
-    free(src_cstr);
-    free(dest_cstr);
-    return Ant_Error_CreateOutOfMemory(js);
-  }
-
-  int mode = nargs > 2 && vtype(args[2]) == kTypeNumber ? (int)Ant_Value_AsNumberUnchecked(args[2]) : 0;
-  bool exclusive = (mode & 1) != 0;
-
-  fs_cp_options_t opts = {
-    .recursive = false,
-    .force = !exclusive,
-    .error_on_exist = exclusive,
-    .dereference = false,
-    .verbatim_symlinks = false,
-    .filter = 0,
-  };
-
-  ant_value_t result = fs_copy_file_sync_impl(js, src_cstr, dest_cstr, &opts, "copyfile");
-  free(src_cstr);
-  free(dest_cstr);
-  
+  free(src);
+  free(dest);
   return result;
 }
 
@@ -3382,25 +3449,27 @@ static ant_value_t fs_copy_symlink_sync_impl(
   const fs_cp_options_t *opts,
   const char *op_name
 ) {
-  struct stat dest_st;
-  if (lstat(dest_cstr, &dest_st) == 0) {
-    if (!opts->force) {
-      if (opts->error_on_exist) {
-        return fs_mk_errno_error(js, EEXIST, op_name, src_cstr, dest_cstr);
-      }
-      return Ant_Value_Undefined;
-    }
-    if (unlink(dest_cstr) != 0) {
-      return fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
-    }
-  } else if (errno != ENOENT) {
-    return fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
-  }
-
   uv_fs_t read_req;
   int rc = uv_fs_readlink(NULL, &read_req, src_cstr, NULL);
   if (rc < 0 || !read_req.ptr) {
     ant_value_t err = fs_mk_uv_error(js, rc, "readlink", src_cstr, dest_cstr);
+    uv_fs_req_cleanup(&read_req);
+    return err;
+  }
+
+  struct stat dest_st;
+  if (lstat(dest_cstr, &dest_st) == 0) {
+    ant_value_t err = Ant_Value_Undefined;
+    if (!opts->force && opts->error_on_exist) err = fs_mk_errno_error(js, EEXIST, op_name, src_cstr, dest_cstr);
+    else if (opts->force && (dest_st.st_mode & S_IFMT) != S_IFLNK) err = fs_mk_errno_error(js, EEXIST, "symlink", src_cstr, dest_cstr);
+    else if (opts->force && unlink(dest_cstr) != 0) err = fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
+
+    if (is_err(err) || !opts->force) {
+      uv_fs_req_cleanup(&read_req);
+      return err;
+    }
+  } else if (errno != ENOENT) {
+    ant_value_t err = fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
     uv_fs_req_cleanup(&read_req);
     return err;
   }
@@ -3435,7 +3504,8 @@ static ant_value_t fs_copy_path_sync_impl(
   const char *src_cstr,
   const char *dest_cstr,
   const fs_cp_options_t *opts,
-  const char *op_name
+  const char *op_name,
+  bool nested
 ) {
   if (is_callable(opts->filter)) {
     ant_value_t filter_args[] = {
@@ -3455,6 +3525,13 @@ static ant_value_t fs_copy_path_sync_impl(
     : lstat(src_cstr, &src_st);
   if (stat_result != 0) {
     return fs_mk_errno_error(js, errno, op_name, src_cstr, dest_cstr);
+  }
+
+  if (!nested) {
+    if (fs_same_file(src_cstr, dest_cstr, opts->sync || opts->dereference))
+      return fs_cp_invalid(js, opts, dest_cstr, "src and dest cannot be the same");
+    if ((src_st.st_mode & S_IFMT) == S_IFDIR && fs_is_inside_dir(src_cstr, dest_cstr))
+      return fs_cp_invalid(js, opts, dest_cstr, "cannot copy a directory to a subdirectory of self");
   }
 
   if ((src_st.st_mode & S_IFMT) == S_IFLNK) {
@@ -3507,7 +3584,7 @@ static ant_value_t fs_copy_path_sync_impl(
         break;
       }
       
-      result = fs_copy_path_sync_impl(js, child_src, child_dest, opts, op_name);
+      result = fs_copy_path_sync_impl(js, child_src, child_dest, opts, op_name, true);
       free(child_src);
       free(child_dest);
       if (is_err(result)) break;
@@ -3517,12 +3594,13 @@ static ant_value_t fs_copy_path_sync_impl(
     return result;
   }
 
-  return fs_copy_file_sync_impl(js, src_cstr, dest_cstr, opts, op_name);
+  return fs_cp_file(js, src_cstr, dest_cstr, opts, op_name);
 }
 
 static ant_value_t fs_cp_sync_common(
   ant_native_params_t,
-  const char *fn_name
+  const char *fn_name,
+  bool sync
 ) {
   if (nargs < 2) return js_mkerr(js, "%s() requires src and dest arguments", fn_name);
   args[0] = Ant_FS_CoercePath(js, args[0]);
@@ -3537,8 +3615,9 @@ static ant_value_t fs_cp_sync_common(
   const char *dest = js_getstr(js, args[1], &dest_len);
   if (!src || !dest) return js_mkerr(js, "Failed to get arguments");
 
-  fs_cp_options_t opts;
-  fs_parse_cp_options(js, nargs >= 3 ? args[2] : Ant_Value_Undefined, &opts);
+  fs_cp_options_t opts = { .sync = sync };
+  ant_value_t parsed = fs_parse_cp_options(js, nargs >= 3 ? args[2] : Ant_Value_Undefined, &opts);
+  if (is_err(parsed)) return parsed;
 
   char *src_cstr = strndup(src, src_len);
   char *dest_cstr = strndup(dest, dest_len);
@@ -3548,19 +3627,19 @@ static ant_value_t fs_cp_sync_common(
     return Ant_Error_CreateOutOfMemory(js);
   }
 
-  ant_value_t result = fs_copy_path_sync_impl(js, src_cstr, dest_cstr, &opts, fn_name);
+  ant_value_t result = fs_copy_path_sync_impl(js, src_cstr, dest_cstr, &opts, fn_name, false);
   free(src_cstr);
   free(dest_cstr);
   return result;
 }
 
 static ant_value_t builtin_fs_cpSync(ant_params_t) {
-  return fs_cp_sync_common(js, args, nargs, "cpSync");
+  return fs_cp_sync_common(js, args, nargs, "cpSync", true);
 }
 
 static ant_value_t builtin_fs_cp(ant_params_t) {
   ant_value_t promise = js_mkpromise(js);
-  ant_value_t result = fs_cp_sync_common(js, args, nargs, "cp");
+  ant_value_t result = fs_cp_sync_common(js, args, nargs, "cp", false);
   if (is_err(result)) js_reject_promise(js, promise, result);
   else js_resolve_promise(js, promise, Ant_Value_Undefined);
   return promise;

@@ -377,6 +377,7 @@ export function targets() {
     'test_for_init_nested_in.cjs',
     'test_for_update_tonumeric.cjs',
     'test_delete_on_primitive.cjs',
+    'test_fs_copy_same_file.cjs',
     'test_fs_dir_async_recursive.cjs',
     'test_fs_handled_errors.cjs',
     'test_derived_ctor_tail_return_check.cjs',
