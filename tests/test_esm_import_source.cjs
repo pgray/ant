@@ -4,6 +4,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
+if (typeof WebAssembly === 'undefined') {
+  console.log('skipped: built without WebAssembly');
+  process.exit(0);
+}
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ant-esm-source-'));
 // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
 const add = Buffer.from('0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b', 'hex');

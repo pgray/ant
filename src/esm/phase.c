@@ -9,7 +9,9 @@
 #include "internal.h"
 #include "silver/engine.h"
 #include "vfs_bundle.h"
+#ifdef ANT_HAVE_WASM
 #include "wasm/wasm.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +32,7 @@ static ant_value_t source_missing_error(ant_t *js, const esm_module_t *mod, cons
   return error;
 }
 
+#ifdef ANT_HAVE_WASM
 static bool is_wasm_data_url(const char *url) {
   static constexpr char mime[] = "data:application/wasm";
   return strncasecmp(url, mime, sizeof(mime) - 1) == 0 && (url[sizeof(mime) - 1] == ',' || url[sizeof(mime) - 1] == ';');
@@ -79,6 +82,11 @@ ant_value_t esm_load_module_source(ant_t *js, esm_module_t *mod, const char *spe
   if (!is_err(module)) mod->source_object = module;
   return module;
 }
+#else
+ant_value_t esm_load_module_source(ant_t *js, esm_module_t *mod, const char *specifier) {
+  return source_missing_error(js, mod, specifier);
+}
+#endif
 
 static const char *const deferred_traps[] = {
   "get", "set", "has", "getOwnPropertyDescriptor", "defineProperty", "deleteProperty", "ownKeys",
